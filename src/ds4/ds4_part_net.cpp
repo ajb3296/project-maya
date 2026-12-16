@@ -7,6 +7,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #pragma comment(lib, "ws2_32.lib")
 using sock_t = SOCKET;
 #define PART_BAD INVALID_SOCKET
@@ -33,8 +34,30 @@ static void part_close(sock_t s) { ::close(s); }
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 
 namespace maya::ds4::part {
+
+void f32_to_bf16(const float* src, uint16_t* dst, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, src + i, 4);
+        if ((u & 0x7fffffffu) > 0x7f800000u) {   // NaN -> quiet NaN
+            dst[i] = (uint16_t) ((u >> 16) | 0x0040u);
+        } else {
+            const uint32_t lsb = (u >> 16) & 1u;
+            u += 0x7fffu + lsb;                  // round-to-nearest-even
+            dst[i] = (uint16_t) (u >> 16);
+        }
+    }
+}
+
+void bf16_to_f32(const uint16_t* src, float* dst, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = (uint32_t) src[i] << 16;
+        std::memcpy(dst + i, &u, 4);
+    }
+}
 
 namespace {
 bool net_init() {
@@ -51,10 +74,37 @@ bool net_init() {
 void tune(sock_t s) {
     int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*) &one, sizeof one);
-    int buf = 8 << 20;
+#if defined(TCP_QUICKACK)
+    setsockopt(s, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof one);
+#endif
+    int buf_mb = 8;
+    if (const char* v = std::getenv("MAYA_POOL_SOCKBUF_MB"))
+        buf_mb = std::max(1, std::min(64, std::atoi(v)));
+    int buf = buf_mb << 20;
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*) &buf, sizeof buf);
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*) &buf, sizeof buf);
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (const char*) &one, sizeof one);
+#if defined(_WIN32)
+    tcp_keepalive ka{};
+    ka.onoff = 1;
+    ka.keepalivetime = 10000;      // 10 s idle before first probe
+    ka.keepaliveinterval = 3000;   // 3 s between probes
+    DWORD bytes = 0;
+    WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof ka, nullptr, 0, &bytes, nullptr, nullptr);
+#else
+#if defined(TCP_KEEPIDLE)
+    int idle = 10;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+#endif
+#if defined(TCP_KEEPINTVL)
+    int intvl = 3;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+#endif
+#if defined(TCP_KEEPCNT)
+    int cnt = 3;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#endif
+#endif
 }
 std::string addr_str(const sockaddr_in& a) {
     char b[64];
@@ -77,6 +127,15 @@ void Conn::close() {
 #endif
     if (fd_ >= 0) part_close((sock_t) fd_);
     fd_ = -1;
+}
+
+void Conn::quickack() {
+#if defined(TCP_QUICKACK)
+    if (fd_ >= 0) {
+        int one = 1;
+        setsockopt((sock_t) fd_, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof one);
+    }
+#endif
 }
 
 bool Conn::connect(const std::string& host, int port, int timeout_ms, std::string& err) {
@@ -109,14 +168,17 @@ bool Conn::connect(const std::string& host, int port, int timeout_ms, std::strin
     int rc = ::connect(s, res->ai_addr, (int) res->ai_addrlen);
     freeaddrinfo(res);
     if (rc != 0) {
-        fd_set w;
+        fd_set w, ex;
         FD_ZERO(&w);
+        FD_ZERO(&ex);
         FD_SET(s, &w);
+        FD_SET(s, &ex);
         timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-        rc = select((int) s + 1, nullptr, &w, nullptr, &tv);
+        // On Windows Winsock2, a failed non-blocking connect() reports in exceptfds rather than writefds.
+        rc = select((int) s + 1, nullptr, &w, &ex, &tv);
         int soerr = 0;
         socklen_t sl = sizeof soerr;
-        if (rc <= 0 || getsockopt(s, SOL_SOCKET, SO_ERROR, (char*) &soerr, &sl) != 0 || soerr != 0) {
+        if (rc <= 0 || FD_ISSET(s, &ex) || getsockopt(s, SOL_SOCKET, SO_ERROR, (char*) &soerr, &sl) != 0 || soerr != 0) {
             part_close(s);
             err = "cannot connect to " + host + ":" + std::to_string(port) + (rc == 0 ? " (timeout)" : "");
             return false;
@@ -133,7 +195,7 @@ bool Conn::connect(const std::string& host, int port, int timeout_ms, std::strin
     return true;
 }
 
-bool Conn::listen(int port, std::string& err) {
+bool Conn::listen(const std::string& bind_host, int port, std::string& err) {
     if (!net_init()) {
         err = "network start-up failed";
         return false;
@@ -147,11 +209,17 @@ bool Conn::listen(int port, std::string& err) {
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*) &one, sizeof one);
     sockaddr_in a{};
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
     a.sin_port = htons((unsigned short) port);
+    if (bind_host.empty() || bind_host == "0.0.0.0" || bind_host == "*") {
+        a.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (inet_pton(AF_INET, bind_host.c_str(), &a.sin_addr) != 1) {
+        part_close(s);
+        err = "invalid bind address " + bind_host;
+        return false;
+    }
     if (bind(s, (sockaddr*) &a, sizeof a) != 0 || ::listen(s, 4) != 0) {
         part_close(s);
-        err = "cannot listen on port " + std::to_string(port);
+        err = "cannot listen on " + (bind_host.empty() ? std::string("0.0.0.0") : bind_host) + ":" + std::to_string(port);
         return false;
     }
     lfd_ = (long long) s;
@@ -257,7 +325,9 @@ bool Conn::recv_frame(uint32_t& op, std::vector<uint8_t>& out) {
         return false;
     }
     out.resize((size_t) len);
-    return len == 0 || recv_all(out.data(), (size_t) len);
+    const bool ok = len == 0 || recv_all(out.data(), (size_t) len);
+    if (ok) quickack();
+    return ok;
 }
 
 // ---- Shm

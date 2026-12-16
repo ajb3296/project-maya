@@ -4291,6 +4291,9 @@ int main(int argc, char** argv) {
         else if (a == "--serve") serve_mode = true;
         else if (a == "--remote-part") o.remote_part = val("--remote-part");   // the pool: host:port of the part server
         else if (a == "--part-from") o.part_from = (int) num("--part-from", 1, 1000, true);   // the pool: a part's first layer
+        else if (a == "--part-to") o.part_to = (int) num("--part-to", 1, 1000, true);         // the pool: front's layer count [0, K)
+        else if (a == "--part-bind") o.part_bind = val("--part-bind");                        // the pool: bind IP for --part-serve
+        else if (a == "--part-bf16") o.part_bf16 = true;                                      // the pool: BF16 wire compression
         else if (a == "--part-serve") part_port = (int) num("--part-serve", 1, 65535, true);  // the pool: serve as a part
         else if (a == "--mixed-plan") mixed_plan = true;   // (serve/mixed_gpus.py: how many layers this GPU takes)
         else if (a == "--parallel") o.seqs = (int) num("--parallel", 1, 8, true);   // (--serve: conversations at once)
@@ -4447,7 +4450,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (part_port > 0) {   // the pool's part server: the front's layers come over the link
-        if (!m.part_serve(part_port, err)) {
+        if (!m.part_serve(o.part_bind, part_port, err)) {
             std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
             return 1;
         }

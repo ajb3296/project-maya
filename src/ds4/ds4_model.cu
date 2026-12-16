@@ -4013,17 +4013,19 @@ struct Model::Impl {
             part_lo = o.part_from;
             part_srv = true;
         }
-        // MAYA_MIXED_FRONT=K (opt-in, with --remote-part): this front keeps only the layers [0, K) - their experts take
-        // its whole VRAM and the part's layers' dense weights stay on disk.  It cannot go on alone: a link that fails
-        // fails the request.
-        if (!part_srv && !o.remote_part.empty())
-            if (const char* v = std::getenv("MAYA_MIXED_FRONT")) {
-                const int k = std::atoi(v);
-                if (k > 0) {
-                    part_hi = k;
-                    front_only = true;
-                }
+        // --part-to K / MAYA_MIXED_FRONT=K (with --remote-part): this front keeps only layers [0, K) - their experts
+        // take its whole VRAM/RAM and the part's layers' dense weights stay on disk.
+        if (!part_srv && !o.remote_part.empty()) {
+            int k = o.part_to;
+            if (k <= 0)
+                if (const char* v = std::getenv("MAYA_MIXED_FRONT")) k = std::atoi(v);
+            if (k > 0) {
+                part_hi = k;
+                front_only = true;
             }
+            part_wire_bf16 = o.part_bf16 ||
+                             (std::getenv("MAYA_POOL_BF16") != nullptr && std::atoi(std::getenv("MAYA_POOL_BF16")) != 0);
+        }
         if (!pk.load(o.pack, err)) return false;
         // (AMD: the prompt GEMMs' measured kernels) the pack's lt-picks.txt, or MAYA_DS4_LT_STORE's file - empty: none,
         // each start measures its own and keeps them to itself (a pack that must not change: a run's own store instead)
@@ -5836,11 +5838,11 @@ struct Model::Impl {
             err = "--part-from " + std::to_string(part_lo) + ": not a layer of this model";
             return false;
         }
+        if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS")) part_timeout_ms = std::max(1000, std::atoi(v));
         if (!o.remote_part.empty()) {   // a front: the part's layers run there while the link lives
             const size_t c = o.remote_part.rfind(':');
             part_host = o.remote_part.substr(0, c);
             part_port = c == std::string::npos ? 8092 : std::atoi(o.remote_part.c_str() + c + 1);
-            if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS")) part_timeout_ms = std::max(1000, std::atoi(v));
             std::string e;
             bool linked = part_connect(e);
             if (!linked && front_only) {
@@ -27807,7 +27809,8 @@ bool Model::step(int token, bool logits, std::string& err) {
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err, [&] { return p.step(token, logits, err); });
 }
-bool Model::part_serve(int port, std::string& err) { return p_->part_serve(port, err); }
+bool Model::part_serve(int port, std::string& err) { return p_->part_serve(std::string(), port, err); }
+bool Model::part_serve(const std::string& bind_host, int port, std::string& err) { return p_->part_serve(bind_host, port, err); }
 bool Model::rhelper_serve(std::string& err) { return p_->rhelper_serve(err); }
 std::string Model::pool_line() const { return p_->pc != nullptr && !p_->part_srv ? p_->part_stats() : std::string(); }
 bool Model::pool_front() const { return p_->front_only; }

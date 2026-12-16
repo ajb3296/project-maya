@@ -1,7 +1,7 @@
 // src/ds4/ds4_part_net.hpp - the pool's link: one TCP connection between the front (the PC that runs the first layers
 // and talks to the server) and a part server (the PC that runs the last layers, the head, the sampling and the DSpark
-// drafter).  Frames: op (u32), flags (u32), length (u64), the payload; both ends little-endian.  TCP_NODELAY, large
-// buffers, a timeout on every wait (a dead link is an error, never a hang).
+// drafter).  Frames: op (u32), flags (u32), length (u64), the payload; both ends little-endian.  TCP_NODELAY,
+// TCP_QUICKACK (Linux), fast keepalive, large buffers, a timeout on every wait (a dead link is an error, never a hang).
 #pragma once
 
 #include <cstddef>
@@ -36,6 +36,11 @@ enum Op : uint32_t {
     kReply = 100,
 };
 
+// Optional 2x wire compression for the F32 residual stream on 1GbE links (round-to-nearest-even; safe in-place when
+// dst == reinterpret_cast<uint16_t*>(src)).
+void f32_to_bf16(const float* src, uint16_t* dst, size_t n);
+void bf16_to_f32(const uint16_t* src, float* dst, size_t n);
+
 class Conn {
 public:
     Conn() = default;
@@ -44,13 +49,16 @@ public:
     Conn& operator=(const Conn&) = delete;
     // the front: connect to host:port within timeout_ms
     bool connect(const std::string& host, int port, int timeout_ms, std::string& err);
-    // the part server: listen on port, then accept() one front at a time
-    bool listen(int port, std::string& err);
+    // the part server: listen on port (optionally bound to bind_host, empty = 0.0.0.0), then accept() one front at a time
+    bool listen(int port, std::string& err) { return listen(std::string(), port, err); }
+    bool listen(const std::string& bind_host, int port, std::string& err);
     bool accept(std::string& err);
     void close();
     bool ok() const { return fd_ >= 0; }
     // every wait after this gives up after ms (0: none)
     void set_timeout(int ms);
+    // Linux: re-arm TCP_QUICKACK to prevent 40ms delayed-ACK stalls on small request/reply hops
+    void quickack();
     bool send_frame(uint32_t op, const void* a, size_t na, const void* b = nullptr, size_t nb = 0,
                     const void* c = nullptr, size_t nc = 0);
     // a frame's header, then its payload into `out` (resized)

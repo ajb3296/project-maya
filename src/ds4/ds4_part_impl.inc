@@ -21,6 +21,8 @@ bool part_failed = false;   // a front: the link failed under the last call
 bool part_pending = false;  // a front: the link failed between calls - the conversation must be read again here
 bool front_dead = false;    // a MAYA_MIXED_FRONT front whose link failed: it cannot go on (broken(): the engine ends)
 bool part_defer = false;    // a front: forward() keeps its window's frame in part_w (verify sends it)
+bool part_wire_bf16 = false; // negotiated via kHello v2: pack F32 residual stream h as BF16 on the wire
+std::vector<float> part_bf16_tmp; // part server: reusable host buffer for BF16->F32 unpack
 int part_timeout_ms = 20000;
 part::Writer part_w;
 double part_net_ms = 0, part_wait_ms = 0, part_local_ms = 0;   // a front: time sending; waiting for replies; own layers
@@ -55,7 +57,7 @@ struct PartTx {
     cudaEvent_t ev[2] = {nullptr, nullptr};
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::array<int64_t, 4>> q;   // k, slot, hdr index, raw bytes
+    std::deque<std::array<int64_t, 6>> q;   // k, slot, hdr index, raw_wire, src_bytes, hand_rows
     std::vector<std::vector<uint8_t>> hdr;  // a header a chunk
     std::atomic<int> busy[2];
     std::atomic<bool> bad{false};
@@ -132,7 +134,10 @@ static bool part_skip_dense() {
     return on;
 }
 bool part_link() const { return pc != nullptr && pc->ok() && part_hi < g.nl; }
-size_t part_hand_row() const { return (size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4; }
+size_t part_h_bytes() const { return (size_t) g.hc * g.dim * (part_wire_bf16 ? 2 : 4); }
+size_t part_tail_row() const { return 8 * 4 + topk_stride() * 4 + cand_stride() * 4; }
+size_t part_hand_row() const { return part_h_bytes() + part_tail_row(); }
+size_t part_hand_row_f32() const { return (size_t) g.hc * g.dim * 4 + part_tail_row(); }
 void part_src_list(int K) {
     part_srcs.clear();
     for (size_t s = 0; s < srcs.size(); ++s) {
@@ -254,8 +259,17 @@ bool part_hand_h2d(const PartRows& pr, const Xfer& x, int T, cudaStream_t s, std
     const uint8_t* q = pr.hand;
     for (int i = 0; i < x.n; ++i) {
         const size_t row = x.bytes[i] / (size_t) T, n = (size_t) (T - pr.r0) * row;
-        CK(cudaMemcpyAsync((uint8_t*) x.dst[i] + (size_t) pr.r0 * row, q, n, cudaMemcpyHostToDevice, s));
-        q += n;
+        if (i == 0 && part_wire_bf16) {
+            const size_t nf = (size_t) (T - pr.r0) * g.hc * g.dim;
+            part_bf16_tmp.resize(nf);
+            part::bf16_to_f32(reinterpret_cast<const uint16_t*>(q), part_bf16_tmp.data(), nf);
+            CK(cudaMemcpyAsync((uint8_t*) x.dst[0] + (size_t) pr.r0 * row, part_bf16_tmp.data(), n,
+                               cudaMemcpyHostToDevice, s));
+            q += nf * 2;
+        } else {
+            CK(cudaMemcpyAsync((uint8_t*) x.dst[i] + (size_t) pr.r0 * row, q, n, cudaMemcpyHostToDevice, s));
+            q += n;
+        }
     }
     return true;
 }
@@ -324,7 +338,7 @@ bool part_connect(std::string& err) {
     if (!pc->connect(part_host, part_port, 5000, err)) return false;
     pc->set_timeout(part_timeout_ms * 6);   // (the first answer: the part may still warm up)
     part::Writer w;
-    w.put<uint32_t>(1);
+    w.put<uint32_t>(part_wire_bf16 ? 2u : 1u);
     w.put<int32_t>(g.nl);
     w.put<int32_t>(g.dim);
     w.put<int32_t>(g.vocab);
@@ -361,9 +375,20 @@ bool part_connect(std::string& err) {
     part_src_list(K);
     part_pending = false;
     part_failed = false;
+    // Measure initial TCP RTT via kSync so 1GbE/10GbE link health is visible immediately at startup.
+    double rtt_ms = -1.0;
+    {
+        const double ts = now_ms();
+        if (pc->send_frame(part::kSync, nullptr, 0)) {
+            uint32_t sop = 0;
+            std::vector<uint8_t> srep;
+            if (pc->recv_frame(sop, srep) && sop == part::kReply) rtt_ms = now_ms() - ts;
+        }
+    }
     std::fprintf(stderr, "ds4 pool: layers 0-%d here, %d-%d, the head, sampling and the drafter on %s (%s); %zu KV "
-                 "source(s) shipped, %zu bytes a row\n",
-                 K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row());
+                 "source(s) shipped, %zu bytes/row (%s wire, RTT %.2f ms)\n",
+                 K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row(),
+                 part_wire_bf16 ? "BF16" : "F32", rtt_ms);
     return true;
 }
 // forward()'s end on a front: the window's frame (its tokens, the sources' new rows, the hand-off) built - sent as
@@ -378,13 +403,23 @@ bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed
     w.put<int32_t>(logits_rows);
     w.put<int32_t>(seed_rows);
     w.put_bytes(tk, (size_t) T * 4);
-    const size_t raw = part_rows_hdr(w, p0, T, true, dl);
+    const size_t raw_wire = part_rows_hdr(w, p0, T, true, dl);
+    const size_t src_bytes = raw_wire - (size_t) T * part_hand_row();
+    const size_t raw_d2h = src_bytes + (size_t) T * part_hand_row_f32();
     const size_t at = w.b.size();
-    w.b.resize(at + raw);
+    w.b.resize(at + raw_d2h);
     const Xfer x = hand_xfer(nullptr, d, T, true);
     Xfer hx = x;   // (the device side of the hand-off: x.src)
     if (!part_rows_d2h(w.b.data() + at, p0, T, &hx, dl, d.st, err)) return false;
     CK(cudaStreamSynchronize(d.st));
+    if (part_wire_bf16) {
+        const size_t nf = (size_t) T * g.hc * g.dim;
+        const size_t tail = (size_t) T * part_tail_row();
+        uint8_t* hp = w.b.data() + at + src_bytes;
+        part::f32_to_bf16(reinterpret_cast<const float*>(hp), reinterpret_cast<uint16_t*>(hp), nf);
+        std::memmove(hp + nf * 2, hp + nf * 4, tail);
+        w.b.resize(at + raw_wire);
+    }
     part_local_ms += 0;
     if (part_defer) {
         part_w = std::move(w);
@@ -671,7 +706,7 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
     // the slots: a chunk's rows at most (its sources' rows and its hand-off) - before the run's header: the part
     // answers the shared block's frame from its main loop
     const int rows = std::max(per, chunk);
-    size_t need = (size_t) rows * part_hand_row();
+    size_t need = (size_t) rows * part_hand_row_f32();
     for (const PartSrc& ps : part_srcs) {
         (void) ps;
         need += (size_t) (rows + 2) * (ckv_rb() + ik_rb());
@@ -727,7 +762,7 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
 void part_tx_loop() {
     cudaSetDevice(ptx.dev_id);
     for (;;) {
-        std::array<int64_t, 4> j;
+        std::array<int64_t, 6> j;
         {
             std::unique_lock<std::mutex> lk(ptx.mu);
             ptx.cv.wait(lk, [this] { return !ptx.q.empty() || ptx.done; });
@@ -745,6 +780,13 @@ void part_tx_loop() {
                 {   // (the sender's own copy: the devices' thread adds headers meanwhile)
                     std::lock_guard<std::mutex> lk(ptx.mu);
                     h = ptx.hdr[(size_t) j[2]];
+                }
+                if (part_wire_bf16 && j[5] > 0) {
+                    const size_t nf = (size_t) j[5] * g.hc * g.dim;
+                    const size_t tail = (size_t) j[5] * part_tail_row();
+                    uint8_t* hp = ptx.slot[sl] + (size_t) j[4];
+                    part::f32_to_bf16(reinterpret_cast<const float*>(hp), reinterpret_cast<uint16_t*>(hp), nf);
+                    std::memmove(hp + nf * 2, hp + nf * 4, tail);
                 }
                 const double t0 = now_ms();
                 if (ptx.shm) {   // (the rows wait in the block: the part copies them out and frees the slot)
@@ -791,12 +833,15 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_
     const bool hand = run.runs(k, part_hi);
     const int r0 = hand ? std::max(0, std::min(run.r0(k, part_hi), T - 1)) : 0;
     std::vector<uint8_t> h;
-    size_t raw = 0;
+    const int hand_rows = hand ? (T - r0) : 0;
+    size_t raw_wire = 0, src_bytes = 0;
     {
         part::Writer w;
         w.put<int32_t>(k);
-        raw = part_rows_hdr(w, p0, T, hand, di, r0);
-        if (raw > ptx.cap) {
+        raw_wire = part_rows_hdr(w, p0, T, hand, di, r0);
+        src_bytes = raw_wire - (size_t) hand_rows * part_hand_row();
+        const size_t raw_d2h = src_bytes + (size_t) hand_rows * part_hand_row_f32();
+        if (raw_d2h > ptx.cap) {
             err = "pool: a chunk larger than its slot";
             return false;
         }
@@ -809,7 +854,7 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_
     {
         std::lock_guard<std::mutex> lk(ptx.mu);
         ptx.hdr.push_back(std::move(h));
-        ptx.q.push_back({k, sl, (int64_t) ptx.hdr.size() - 1, (int64_t) raw});
+        ptx.q.push_back({k, sl, (int64_t) ptx.hdr.size() - 1, (int64_t) raw_wire, (int64_t) src_bytes, (int64_t) hand_rows});
     }
     ptx.cv.notify_one();
     (void) d;
@@ -882,6 +927,11 @@ bool part_chunk_in(int k, std::string& err) {
 }
 void part_reader_loop() {
     for (;;) {
+        // Bounded backpressure on remote TCP chunks: prevent unbounded RAM growth when the front outpaces a slower part.
+        {
+            std::unique_lock<std::mutex> lk(prx_mu);
+            prx_cv.wait(lk, [this] { return !prx_run || prx_chunks.size() < 2; });
+        }
         uint32_t op = 0;
         std::vector<uint8_t> b;
         pc->set_timeout(0);
@@ -957,10 +1007,11 @@ bool part_reply_send(int32_t st, const std::string& msg, const part::Writer* w =
     return pc->send_frame(part::kReply, h.b.data(), h.b.size());
 }
 // the part server's loop: one front at a time; each connection starts from an empty conversation
-bool part_serve(int port, std::string& err) {
+bool part_serve(const std::string& bind_host, int port, std::string& err) {
     pc = std::make_unique<part::Conn>();
-    if (!pc->listen(port, err)) return false;
-    std::fprintf(stderr, "ds4 pool: part server on port %d, layers %d-%d, the head%s\n", port, part_lo, g.nl - 1,
+    if (!pc->listen(bind_host, port, err)) return false;
+    std::fprintf(stderr, "ds4 pool: part server on %s:%d, layers %d-%d, the head%s\n",
+                 bind_host.empty() ? "0.0.0.0" : bind_host.c_str(), port, part_lo, g.nl - 1,
                  g.n_mtp > 0 ? " and the drafter" : "");
     std::fflush(stderr);
     for (;;) {
@@ -968,6 +1019,8 @@ bool part_serve(int port, std::string& err) {
         std::fprintf(stderr, "ds4 pool: front %s connected\n", pc->peer().c_str());
         reset();
         part_dargs = DraftArgs();
+        part_wire_bf16 = false;
+        prx_run = false;
         prx_chunks.clear();
         prx_ops.clear();
         std::thread rd([this] { part_reader_loop(); });
@@ -990,6 +1043,11 @@ bool part_serve(int port, std::string& err) {
                      "%.0f ms in %lld drafts; verify windows %.0f ms\n", part_busy_total - tb0, st.layer_ms - s0.layer_ms,
                      st.head_ms - s0.head_ms, (long long) (st.tokens - s0.tokens), st.draft_ms - s0.draft_ms,
                      (long long) (st.drafts_rounds - s0.drafts_rounds), st.verify_ms - s0.verify_ms);
+        {
+            std::lock_guard<std::mutex> lk(prx_mu);
+            prx_run = false;
+            prx_cv.notify_all();
+        }
         pc->close();
         if (rd.joinable()) rd.join();
         prx_chunks.clear();
@@ -1021,7 +1079,7 @@ std::string part_session() {
         switch (op) {
         case part::kHello: {
             reply = true;
-            (void) r.get<uint32_t>();
+            const uint32_t ver = r.get<uint32_t>();
             const int nl = r.get<int32_t>(), dim = r.get<int32_t>(), vocab = r.get<int32_t>();
             const int64_t ctx = r.get<int64_t>();
             const int ch = r.get<int32_t>();
@@ -1032,8 +1090,10 @@ std::string part_session() {
             else if (ch > chunk) ok = false, err = "the front's prompt chunk " + std::to_string(ch) + " > " +
                                                       std::to_string(chunk);
             if (ok) {
+                part_wire_bf16 = ver >= 2u;
                 char b[128];
-                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d", part_lo, g.nl - 1, chunk);
+                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d, %s", part_lo, g.nl - 1, chunk,
+                              part_wire_bf16 ? "BF16" : "F32");
                 part::Writer h;
                 h.put<int32_t>(0);
                 h.put_str(b);

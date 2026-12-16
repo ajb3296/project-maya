@@ -91,6 +91,9 @@ struct Options {
     // drafter (Model::part_serve)
     std::string remote_part;
     int part_from = 0;
+    int part_to = 0;            // --part-to K: front holds only layers [0, K) (same as MAYA_MIXED_FRONT=K)
+    std::string part_bind;      // --part-bind IP: interface IP for --part-serve (empty = 0.0.0.0)
+    bool part_bf16 = false;     // --part-bf16: pack F32 residual stream to BF16 on the wire (2x less bandwidth)
 };
 
 /// A picture in the prompt: its span's rows (every position of the span carries the image token), BF16 [span][dim]
@@ -426,6 +429,7 @@ public:
     void save_profile() const;
     /// The pool's part server: answers one front at a time on port (never returns unless the port cannot be used).
     bool part_serve(int port, std::string& err);
+    bool part_serve(const std::string& bind_host, int port, std::string& err);
     /// MAYA_MIXED_HELPER (DS4_RHELPER_SERVE=<name>): computes a lead engine's experts its VRAM leaves over, until it ends.
     bool rhelper_serve(std::string& err);
     /// The pool's line for the logs ("" when not a front).
