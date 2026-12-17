@@ -43,6 +43,7 @@ enum Op : uint32_t {
     kRhJob = 28,       // TCP rhelper: decode layer picks + active BF16/F32 hidden rows
     kRhAns = 29,       // TCP rhelper: weighted expert sum vectors for active rows
     kRhBye = 30,       // TCP rhelper: graceful session end
+    kRhPrefetch = 31,  // TCP rhelper: fire-and-forget next-layer RAM->VRAM PCIe prefetch hint
     kReply = 100,
 };
 

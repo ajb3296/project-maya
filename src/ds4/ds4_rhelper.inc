@@ -24,6 +24,7 @@
     bool rh_wire_bf16 = true;     // DS4_RHELPER_BF16=0 disables BF16 compression on TCP rhelper frames
     bool rh_tcp_ram = true;       // DS4_RHELPER_TCP_RAM=0: helper advertises VRAM experts only (not Linux RAM store)
     bool rh_tcp_steal_vram = true; // DS4_RHELPER_TCP_STEAL_VRAM=0: only offload lead disk misses, not lead RAM -> helper VRAM
+    bool rh_tcp_prefetch = true;   // DS4_RHELPER_PREFETCH=0: disable predictive next-layer RAM->VRAM prefetch hints
     std::unique_ptr<part::Conn> rh_conn;
     bool rh_inflight = false;
     unsigned rh_inflight_seq = 0;
@@ -915,6 +916,7 @@
         }();
         if (const char* v = ds4_env("DS4_RHELPER_BF16")) rh_wire_bf16 = std::atoi(v) != 0;
         if (const char* v = ds4_env("DS4_RHELPER_TCP_STEAL_VRAM")) rh_tcp_steal_vram = std::atoi(v) != 0;
+        if (const char* v = ds4_env("DS4_RHELPER_PREFETCH")) rh_tcp_prefetch = std::atoi(v) != 0;
         const double t0 = now_ms();
         while (!rh_conn->connect(rh_host, rh_port, 5000, err)) {
             if (now_ms() - t0 > (double) timeout_ms) {
@@ -1037,6 +1039,42 @@
         }
         rh_inflight = true;
         rh_inflight_seq = seq;
+    }
+
+    void rh_tcp_send_prefetch(int li, const Req& r, int T) {
+        if (!rh_tcp_prefetch || !rh_conn || !rh_conn->ok() || helper_dead.load(std::memory_order_relaxed)) return;
+        int32_t ebuf[8];
+        for (int a = 1; a <= 1; ++a) {   // next layer (li + 1): highest accuracy (~80-90%)
+            const int j = li + a;
+            const int m = std::min(r.na[a - 1], kAhead1);
+            if (m <= 0 || j < 0 || j >= g.nl || j >= (int) L.size()) continue;
+            const Layer& n = L[(size_t) j];
+            if (n.helper.empty() || n.mtp || n.nm != 1) continue;
+            uint32_t cnt = 0;
+            for (int t = 0; t < T && cnt < 8; ++t) {
+                for (int i = 0; i < m && cnt < 8; ++i) {
+                    const int e = r.ahead[t][(a - 1) * kAhead1 + i];
+                    if (e < 0 || e >= n.n_exp) continue;
+                    // Only prefetch experts in helper's RAM store (hkind == 1); permanent VRAM (== 2) needs no DMA
+                    if ((uintptr_t) n.helper[(size_t) e] != 1u) continue;
+                    bool dup = false;
+                    for (uint32_t k = 0; k < cnt; ++k) if (ebuf[k] == e) { dup = true; break; }
+                    if (!dup) ebuf[cnt++] = e;
+                }
+            }
+            if (cnt == 0) continue;
+            part::Writer w;
+            w.put<int32_t>(j);
+            w.put<uint32_t>(cnt);
+            for (uint32_t k = 0; k < cnt; ++k) w.put<int32_t>(ebuf[k]);
+            if (!rh_conn->send_frame(part::kRhPrefetch, w.b.data(), w.b.size())) {
+                if (!helper_dead.exchange(true))
+                    std::fprintf(stderr, "ds4: TCP helper prefetch send failed (%s) - falling back to local CPU lane\n",
+                                 rh_conn->last_error().c_str());
+                st.helper_dead = 1;
+                return;
+            }
+        }
     }
 
     bool rh_tcp_recv_ans(unsigned seq, int T, Resp& rp, const std::vector<std::pair<int, int>>& hp) {
@@ -1173,19 +1211,44 @@
                 }
             }
         }
-        // Pinned host buffers for fast H2D/D2H on GPU picks
-        std::vector<unsigned long long> h_plan(WE, 0ull);
-        std::vector<float> h_w(WE, 0.0f);
-        std::vector<float> h_x((size_t) kWin * (size_t) kMaxDim, 0.0f);
-        std::vector<float> h_vout((size_t) kWin * D, 0.0f);
+        // True GPU-pinned host buffers (cudaHostAlloc) for zero-copy async H2D/D2H DMA
+        struct PinCleanup {
+            std::vector<void*> ptrs;
+            cudaStream_t copy_st = nullptr;
+            std::vector<cudaEvent_t> evs;
+            ~PinCleanup() {
+                for (cudaEvent_t ev : evs) if (ev) cudaEventDestroy(ev);
+                if (copy_st) cudaStreamDestroy(copy_st);
+                for (void* p : ptrs) if (p) cudaFreeHost(p);
+            }
+        } pc;
+        auto pin_alloc = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, std::max<size_t>(bytes, 64), cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
+                pc.ptrs.push_back(p);
+                return p;
+            }
+            cudaGetLastError();
+            return nullptr;
+        };
+        std::vector<unsigned long long> h_plan_fb;
+        std::vector<float> h_w_fb, h_x_fb, h_vout_fb;
+        unsigned long long* h_plan_p = (unsigned long long*) pin_alloc(WE * sizeof(unsigned long long));
+        if (!h_plan_p) { h_plan_fb.resize(WE, 0ull); h_plan_p = h_plan_fb.data(); }
+        float* h_w_p = (float*) pin_alloc(WE * sizeof(float));
+        if (!h_w_p) { h_w_fb.resize(WE, 0.0f); h_w_p = h_w_fb.data(); }
+        float* h_x_p = (float*) pin_alloc((size_t) kWin * (size_t) kMaxDim * sizeof(float));
+        if (!h_x_p) { h_x_fb.resize((size_t) kWin * (size_t) kMaxDim, 0.0f); h_x_p = h_x_fb.data(); }
+        float* h_vout_p = (float*) pin_alloc((size_t) kWin * D * sizeof(float));
+        if (!h_vout_p) { h_vout_fb.resize((size_t) kWin * D, 0.0f); h_vout_p = h_vout_fb.data(); }
+        const bool host_pinned_ok = !pc.ptrs.empty();
         std::vector<float> h_yout((size_t) kWin * D, 0.0f);
         std::vector<uint16_t> h_bf16((size_t) kWin * D, 0);
         std::vector<Ent> ents;
         struct RecvPick { int e, t; float w; };
         std::vector<RecvPick> vpicks, cpicks;
 
-        // Allocate small GPU staging slots on helper GPU to stream Linux GPU-pinned RAM-store experts over PCIe
-        // instead of computing them on slow host CPU (e.g. i7-6700K)!
+        // Allocate VRAM staging cache + dedicated async PCIe copy stream for RAM->GPU streaming & predictive prefetch
         uint8_t* rh_stage = nullptr;
         size_t stage_blob = 0;
         int rh_stage_n = 0;
@@ -1195,7 +1258,7 @@
                 if (l.lay.fmt == gg::kFmtMXFP4 && l.n_cls == 1) stage_blob = std::max(stage_blob, align256(l.blob));
             }
             if (stage_blob > 0) {
-                for (int try_n : {8, 4, 2, 1}) {
+                for (int try_n : {16, 12, 8, 4, 2, 1}) {
                     void* p = nullptr;
                     if (cudaMalloc(&p, (size_t) try_n * stage_blob) == cudaSuccess && p != nullptr) {
                         rh_stage = (uint8_t*) p;
@@ -1203,18 +1266,86 @@
                         helper_allocs.push_back(p);
                         break;
                     }
-                    cudaGetLastError();   // clear OOM before retrying smaller count
+                    cudaGetLastError();
                 }
             }
         }
+        cudaStream_t copy_st = helper_st;
+        if (rh_stage_n > 0) {
+            if (cudaStreamCreateWithFlags(&pc.copy_st, cudaStreamNonBlocking) == cudaSuccess && pc.copy_st != nullptr)
+                copy_st = pc.copy_st;
+        }
+        struct StageSlot {
+            int layer = -1;
+            int e = -1;
+            int sto = -1;
+            uint64_t stamp = 0;
+            cudaEvent_t ev = nullptr;
+            bool in_use = false;
+        };
+        std::vector<StageSlot> sslots((size_t) rh_stage_n);
+        for (int s = 0; s < rh_stage_n; ++s) {
+            cudaEvent_t ev = nullptr;
+            if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess && ev != nullptr) {
+                sslots[(size_t) s].ev = ev;
+                pc.evs.push_back(ev);
+            }
+        }
+        uint64_t stage_clock = 0;
+        auto unpin_done_slots = [&]() {
+            if (!store) return;
+            for (auto& sl : sslots) {
+                if (sl.sto >= 0 && (sl.ev == nullptr || cudaEventQuery(sl.ev) == cudaSuccess)) {
+                    store->unpin(sl.sto);
+                    sl.sto = -1;
+                }
+            }
+        };
+        auto find_slot = [&](int layer, int e) -> int {
+            for (int s = 0; s < rh_stage_n; ++s)
+                if (sslots[(size_t) s].layer == layer && sslots[(size_t) s].e == e) return s;
+            return -1;
+        };
+        auto pick_victim_slot = [&](int protect_layer) -> int {
+            int best = -1;
+            for (int pass = 0; pass < 2 && best < 0; ++pass) {
+                for (int s = 0; s < rh_stage_n; ++s) {
+                    const auto& sl = sslots[(size_t) s];
+                    if (sl.in_use) continue;
+                    if (pass == 0 && sl.layer == protect_layer) continue;
+                    if (best < 0 || sl.stamp < sslots[(size_t) best].stamp) best = s;
+                }
+            }
+            return best;
+        };
+        auto start_slot_dma = [&](int s, int layer, int e, int sto) {
+            auto& sl = sslots[(size_t) s];
+            if (sl.sto >= 0) {
+                if (sl.ev) cudaEventSynchronize(sl.ev);
+                if (store) store->unpin(sl.sto);
+                sl.sto = -1;
+            }
+            const Layer& l = L[(size_t) layer];
+            uint8_t* dst_slot = rh_stage + (size_t) s * stage_blob;
+            for (int r = 0; r < 3; ++r) {
+                cudaMemcpyAsync(dst_slot + l.lay.trellis[r], store->mat_of(sto, r),
+                                mx_part_bytes(l, r), cudaMemcpyHostToDevice, copy_st);
+            }
+            if (sl.ev) cudaEventRecord(sl.ev, copy_st);
+            sl.layer = layer;
+            sl.e = e;
+            sl.sto = sto;
+            sl.stamp = ++stage_clock;
+        };
+
         rh_conn = std::make_unique<part::Conn>();
         if (!rh_conn->listen(rh_host, rh_port, err)) return false;
         std::fprintf(stderr,
                      "ds4: TCP helper server on %s:%d ready (%llu VRAM experts + %llu RAM experts, "
-                     "RAM->GPU stream %d slots / %.0f MB, %s wire)\n",
+                     "RAM->GPU prefetch cache %d slots / %.0f MB, %s host, %s wire)\n",
                      rh_host.empty() ? "0.0.0.0" : rh_host.c_str(), rh_port, n_vram_tot, n_ram_tot,
                      rh_stage_n, (double) rh_stage_n * (double) stage_blob / (1024.0 * 1024.0),
-                     rh_wire_bf16 ? "BF16" : "F32");
+                     host_pinned_ok ? "pinned" : "pageable", rh_wire_bf16 ? "BF16" : "F32");
         std::fflush(stderr);
 
         for (;;) {
@@ -1223,7 +1354,7 @@
             std::fflush(stderr);
             rh_conn->set_timeout(0);   // idle wait between requests
             bool session_bf16 = rh_wire_bf16;
-            long long jobs = 0, v_tot = 0, s_tot = 0, c_tot = 0, last_log_jobs = 0;
+            long long jobs = 0, v_tot = 0, pf_hit = 0, s_miss = 0, c_tot = 0, last_log_jobs = 0;
             double busy_ms = 0.0, last_log_ms = now_ms();
             uint32_t op = 0;
             std::vector<uint8_t> in;
@@ -1251,6 +1382,33 @@
                     w.put<uint8_t>(session_bf16 ? 1 : 0);
                     w.put<uint32_t>((uint32_t) hbits.size());
                     if (!rh_conn->send_frame(part::kRhHello, w.b.data(), w.b.size(), hbits.data(), hbits.size())) break;
+                    continue;
+                }
+                if (op == part::kRhPrefetch) {
+                    if (rh_stage != nullptr && rh_stage_n > 0 && store) {
+                        unpin_done_slots();
+                        part::Reader rd(in);
+                        const int32_t pl = rd.get<int32_t>();
+                        const uint32_t cnt = rd.get<uint32_t>();
+                        if (!rd.bad && pl >= 0 && pl < g.nl && store->covers(pl) &&
+                            L[(size_t) pl].lay.fmt == gg::kFmtMXFP4 && L[(size_t) pl].n_cls == 1) {
+                            const uint32_t lim = std::min<uint32_t>(cnt, (uint32_t) std::min(6, rh_stage_n));
+                            for (uint32_t k = 0; k < lim; ++k) {
+                                const int32_t pe = rd.get<int32_t>();
+                                if (rd.bad || pe < 0 || pe >= L[(size_t) pl].n_exp) break;
+                                const int ex = find_slot(pl, pe);
+                                if (ex >= 0) {
+                                    sslots[(size_t) ex].stamp = ++stage_clock;
+                                    continue;
+                                }
+                                const int vic = pick_victim_slot(pl);
+                                if (vic < 0) continue;
+                                const int sto = store->acquire(pl, pe);
+                                if (sto < 0) continue;
+                                start_slot_dma(vic, pl, pe, sto);
+                            }
+                        }
+                    }
                     continue;
                 }
                 if (op != part::kRhJob) break;
@@ -1283,7 +1441,7 @@
                 size_t aidx = 0;
                 for (int t = 0; t < T; ++t) {
                     if (!((tmask >> t) & 1u)) continue;
-                    float* dst = h_x.data() + (size_t) t * (size_t) kMaxDim;
+                    float* dst = h_x_p + (size_t) t * (size_t) kMaxDim;
                     if (session_bf16) part::bf16_to_f32((const uint16_t*) (raw + aidx * row_bytes), dst, D);
                     else std::memcpy(dst, raw + aidx * row_bytes, D * sizeof(float));
                     ++aidx;
@@ -1291,28 +1449,28 @@
                 for (int t = 0; t < T; ++t) {
                     if ((tmask >> t) & 1u) std::memset(h_yout.data() + (size_t) t * D, 0, D * sizeof(float));
                 }
-                // Helper lambda: execute a batch of (device_ptr, t, w) picks on helper GPU and add into h_yout
+
                 struct GpuPick { unsigned long long addr; int t; float w; };
                 std::vector<GpuPick> gbatch;
                 bool x_uploaded = false;
                 auto run_gpu_batch = [&](const std::vector<GpuPick>& gp) {
                     if (gp.empty()) return;
-                    std::fill(h_plan.begin(), h_plan.begin() + (size_t) T * kPicks, 0ull);
-                    std::fill(h_w.begin(), h_w.begin() + (size_t) T * kPicks, 0.0f);
+                    std::memset(h_plan_p, 0, (size_t) T * kPicks * sizeof(unsigned long long));
+                    std::memset(h_w_p, 0, (size_t) T * kPicks * sizeof(float));
                     int cnt[kWin] = {};
                     for (const auto& p : gp) {
                         const int slot_i = cnt[p.t]++;
                         if (slot_i < l.k_exp) {
-                            h_plan[(size_t) p.t * kPicks + (size_t) slot_i] = p.addr;
-                            h_w[(size_t) p.t * kPicks + (size_t) slot_i] = p.w;
+                            h_plan_p[(size_t) p.t * kPicks + (size_t) slot_i] = p.addr;
+                            h_w_p[(size_t) p.t * kPicks + (size_t) slot_i] = p.w;
                         }
                     }
-                    cudaMemcpyAsync(helper_plan, h_plan.data(), (size_t) T * kPicks * 8, cudaMemcpyHostToDevice, helper_st);
-                    cudaMemcpyAsync(helper_w, h_w.data(), (size_t) T * kPicks * 4, cudaMemcpyHostToDevice, helper_st);
+                    cudaMemcpyAsync(helper_plan, h_plan_p, (size_t) T * kPicks * 8, cudaMemcpyHostToDevice, helper_st);
+                    cudaMemcpyAsync(helper_w, h_w_p, (size_t) T * kPicks * 4, cudaMemcpyHostToDevice, helper_st);
                     if (!x_uploaded) {
                         for (int t = 0; t < T; ++t) {
                             if (!((tmask >> t) & 1u)) continue;
-                            cudaMemcpyAsync(helper_x + (size_t) t * D, h_x.data() + (size_t) t * (size_t) kMaxDim,
+                            cudaMemcpyAsync(helper_x + (size_t) t * D, h_x_p + (size_t) t * (size_t) kMaxDim,
                                             D * sizeof(float), cudaMemcpyHostToDevice, helper_st);
                         }
                         x_uploaded = true;
@@ -1368,21 +1526,27 @@
                             x3::moe_down(ma, helper_h, nullptr, rh_dout, helper_st);
                         }
                     }
-                    cudaMemcpyAsync(h_vout.data(), rh_dout, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToHost, helper_st);
+                    cudaMemcpyAsync(h_vout_p, rh_dout, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToHost, helper_st);
                     cudaStreamSynchronize(helper_st);
                     for (int t = 0; t < T; ++t) {
                         if (!((tmask >> t) & 1u)) continue;
                         float* o = h_yout.data() + (size_t) t * D;
-                        const float* vy = h_vout.data() + (size_t) t * D;
+                        const float* vy = h_vout_p + (size_t) t * D;
                         for (size_t e = 0; e < D; ++e) o[e] += vy[e];
                     }
                 };
 
-                // 1) Separate cpicks into GPU-streamable RAM-store experts vs CPU fallback
+                unpin_done_slots();
+                for (auto& sl : sslots) sl.in_use = false;
+
+                // 1) Resolve cpicks against VRAM prefetch cache first (zero PCIe copy on hit!), then stream misses
                 std::vector<RecvPick> cpu_fb;
-                struct StreamExp { int e; int sto; };
-                std::vector<StreamExp> s_exps;
-                std::vector<RecvPick> s_picks;
+                std::vector<int> miss_exps;
+                std::vector<RecvPick> miss_picks;
+                gbatch.clear();
+                for (const auto& vp : vpicks) gbatch.push_back({vt[(size_t) vp.e], vp.t, vp.w});
+                v_tot += (long long) vpicks.size();
+
                 if (!cpicks.empty() && rh_stage != nullptr && rh_stage_n > 0 && store && store->covers(l.il) &&
                     l.lay.fmt == gg::kFmtMXFP4 && l.n_cls == 1) {
                     std::sort(cpicks.begin(), cpicks.end(), [](const RecvPick& a, const RecvPick& b) {
@@ -1390,48 +1554,72 @@
                     });
                     for (size_t a = 0; a < cpicks.size();) {
                         const int e = cpicks[a].e;
-                        const int sto = store->acquire(l.il, e);
-                        if (sto >= 0) {
-                            s_exps.push_back({e, sto});
-                            while (a < cpicks.size() && cpicks[a].e == e) s_picks.push_back(cpicks[a++]);
+                        const int hit_s = find_slot(l.il, e);
+                        if (hit_s >= 0) {
+                            auto& sl = sslots[(size_t) hit_s];
+                            sl.in_use = true;
+                            sl.stamp = ++stage_clock;
+                            if (sl.ev && copy_st != helper_st) cudaStreamWaitEvent(helper_st, sl.ev, 0);
+                            const unsigned long long saddr = (unsigned long long) (uintptr_t) (rh_stage + (size_t) hit_s * stage_blob);
+                            while (a < cpicks.size() && cpicks[a].e == e) {
+                                gbatch.push_back({saddr, cpicks[a].t, cpicks[a].w});
+                                ++pf_hit;
+                                ++a;
+                            }
                         } else {
-                            while (a < cpicks.size() && cpicks[a].e == e) cpu_fb.push_back(cpicks[a++]);
+                            miss_exps.push_back(e);
+                            while (a < cpicks.size() && cpicks[a].e == e) miss_picks.push_back(cpicks[a++]);
                         }
                     }
                 } else {
                     cpu_fb = std::move(cpicks);
                 }
 
-                // 2) Execute permanent VRAM picks + streamed RAM-store picks on helper GPU (zero host CPU math!)
-                gbatch.clear();
-                for (const auto& vp : vpicks) gbatch.push_back({vt[(size_t) vp.e], vp.t, vp.w});
-                v_tot += (long long) vpicks.size();
-
-                if (s_exps.empty()) {
+                // 2) Stream any prefetch misses on copy_st and execute fused GPU batches
+                if (miss_exps.empty()) {
                     run_gpu_batch(gbatch);
                 } else {
-                    for (size_t base = 0; base < s_exps.size(); base += (size_t) rh_stage_n) {
-                        const size_t bend = std::min(s_exps.size(), base + (size_t) rh_stage_n);
-                        for (size_t u = base; u < bend; ++u) {
-                            uint8_t* dst_slot = rh_stage + (u - base) * stage_blob;
-                            const int sto = s_exps[u].sto;
-                            for (int r = 0; r < 3; ++r) {
-                                cudaMemcpyAsync(dst_slot + l.lay.trellis[r], store->mat_of(sto, r),
-                                                mx_part_bytes(l, r), cudaMemcpyHostToDevice, helper_st);
+                    size_t mi = 0;
+                    while (mi < miss_exps.size()) {
+                        while (mi < miss_exps.size()) {
+                            const int vic = pick_victim_slot(l.il);
+                            if (vic < 0) break;
+                            const int e = miss_exps[mi];
+                            const int sto = store->acquire(l.il, e);
+                            if (sto < 0) {
+                                for (const auto& mp : miss_picks) if (mp.e == e) cpu_fb.push_back(mp);
+                                ++mi;
+                                continue;
                             }
-                            const unsigned long long saddr = (unsigned long long) (uintptr_t) dst_slot;
-                            for (const auto& sp : s_picks) {
-                                if (sp.e == s_exps[u].e) {
-                                    gbatch.push_back({saddr, sp.t, sp.w});
-                                    ++s_tot;
+                            sslots[(size_t) vic].in_use = true;
+                            start_slot_dma(vic, l.il, e, sto);
+                            if (sslots[(size_t) vic].ev && copy_st != helper_st)
+                                cudaStreamWaitEvent(helper_st, sslots[(size_t) vic].ev, 0);
+                            const unsigned long long saddr = (unsigned long long) (uintptr_t) (rh_stage + (size_t) vic * stage_blob);
+                            for (const auto& mp : miss_picks) {
+                                if (mp.e == e) {
+                                    gbatch.push_back({saddr, mp.t, mp.w});
+                                    ++s_miss;
                                 }
                             }
+                            ++mi;
+                        }
+                        if (gbatch.empty()) {
+                            for (auto& sl : sslots) sl.in_use = false;
+                            continue;
                         }
                         run_gpu_batch(gbatch);
                         gbatch.clear();
-                        for (size_t u = base; u < bend; ++u) store->unpin(s_exps[u].sto);
+                        for (auto& sl : sslots) {
+                            sl.in_use = false;
+                            if (sl.sto >= 0 && (sl.ev == nullptr || cudaEventQuery(sl.ev) == cudaSuccess)) {
+                                store->unpin(sl.sto);
+                                sl.sto = -1;
+                            }
+                        }
                     }
                 }
+                for (auto& sl : sslots) sl.in_use = false;
 
                 // 3) Rare CPU fallback only if an expert was evicted from RAM store or GPU-stream disabled
                 if (!cpu_fb.empty()) {
@@ -1456,8 +1644,8 @@
                         }
                         ents.push_back(en);
                     }
-                    if (store && store->covers(l.il)) cpu_experts_store(l, h_x.data(), ents, (size_t) kMaxDim, nullptr);
-                    else cpu_experts(l, h_x.data(), ents, (size_t) kMaxDim);
+                    if (store && store->covers(l.il)) cpu_experts_store(l, h_x_p, ents, (size_t) kMaxDim, nullptr);
+                    else cpu_experts(l, h_x_p, ents, (size_t) kMaxDim);
                     for (int sl = 0; sl < nslots; ++sl) {
                         float* o = h_yout.data() + (size_t) tok_of[sl] * D;
                         const float* y = c_yd.data() + (size_t) sl * D;
@@ -1466,6 +1654,7 @@
                     }
                     c_tot += (long long) cpu_fb.size();
                 }
+
                 // 4) Pack active rows (BF16 or F32) and send kRhAns
                 part::Writer aw;
                 aw.put<uint32_t>(seq);
@@ -1475,27 +1664,37 @@
                     if (!((tmask >> t) & 1u)) continue;
                     const float* src = h_yout.data() + (size_t) t * D;
                     if (session_bf16) part::f32_to_bf16(src, h_bf16.data() + out_idx * D, D);
-                    else std::memcpy(h_vout.data() + out_idx * D, src, D * sizeof(float));
+                    else std::memcpy(h_vout_p + out_idx * D, src, D * sizeof(float));
                     ++out_idx;
                 }
-                const void* apay = session_bf16 ? (const void*) h_bf16.data() : (const void*) h_vout.data();
+                const void* apay = session_bf16 ? (const void*) h_bf16.data() : (const void*) h_vout_p;
                 const size_t abytes = out_idx * D * (session_bf16 ? sizeof(uint16_t) : sizeof(float));
                 if (!rh_conn->send_frame(part::kRhAns, aw.b.data(), aw.b.size(), apay, abytes)) break;
                 busy_ms += now_ms() - tj0;
                 ++jobs;
                 const double tnow = now_ms();
                 if (tnow - last_log_ms >= 5000.0 && jobs > last_log_jobs) {
+                    const long long stot = pf_hit + s_miss;
+                    const double hr = stot > 0 ? 100.0 * (double) pf_hit / (double) stot : 0.0;
                     std::fprintf(stderr,
-                                 "ds4: TCP helper live: %lld jobs (%lld VRAM, %lld RAM->GPU stream, %lld CPU), %.2f ms/job\n",
-                                 jobs, v_tot, s_tot, c_tot, busy_ms / (double) jobs);
+                                 "ds4: TCP helper live: %lld jobs (%lld VRAM, %lld pf-HIT / %lld miss [%.0f%%], %lld CPU), %.2f ms/job\n",
+                                 jobs, v_tot, pf_hit, s_miss, hr, c_tot, busy_ms / (double) jobs);
                     std::fflush(stderr);
                     last_log_ms = tnow;
                     last_log_jobs = jobs;
                 }
             }
+            if (copy_st) cudaStreamSynchronize(copy_st);
+            if (store) {
+                for (auto& sl : sslots) {
+                    if (sl.sto >= 0) { store->unpin(sl.sto); sl.sto = -1; }
+                }
+            }
+            const long long stot = pf_hit + s_miss;
+            const double hr = stot > 0 ? 100.0 * (double) pf_hit / (double) stot : 0.0;
             std::fprintf(stderr,
-                         "ds4: TCP helper: lead disconnected after %lld jobs (%lld VRAM, %lld RAM->GPU stream, %lld CPU, %.1f ms busy)\n",
-                         jobs, v_tot, s_tot, c_tot, busy_ms);
+                         "ds4: TCP helper: lead disconnected after %lld jobs (%lld VRAM, %lld pf-HIT / %lld miss [%.0f%%], %lld CPU, %.1f ms busy)\n",
+                         jobs, v_tot, pf_hit, s_miss, hr, c_tot, busy_ms);
             std::fflush(stderr);
             rh_conn->close();
         }

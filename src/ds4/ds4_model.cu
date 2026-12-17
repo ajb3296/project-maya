@@ -17885,6 +17885,7 @@ struct Model::Impl {
                     }
                 }
                 if (rh_tcp && rh_lead && hon && !hpicks.empty()) rh_tcp_send_job(li, T, next, r, hpicks);
+                if (rh_tcp && rh_lead && ahead_mode > 0) rh_tcp_send_prefetch(li, r, T);
                 if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, next, T);
                 // the PCIe lane (a decoded token on a layer that streams): the picks it takes leave the CPU lane's, their
                 // copies start now (lane_take)
