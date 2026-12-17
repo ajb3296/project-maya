@@ -39,6 +39,10 @@ enum Op : uint32_t {
     kVerifyMulti = 24, // --parallel: verify_multi for run i of last step_multi_spec on part
     kDraftMulti = 25,  // --parallel: draft_multi for n conversations on part in one RTT
     kPipeSubmit = 26,  // --parallel + MAYA_DS4_PIPE=1: async pipelined micro-batch step with inline per-row sampling
+    kRhHello = 27,     // TCP rhelper: handshake + helper expert residency map (0=none, 1=RAM, 2=VRAM)
+    kRhJob = 28,       // TCP rhelper: decode layer picks + active BF16/F32 hidden rows
+    kRhAns = 29,       // TCP rhelper: weighted expert sum vectors for active rows
+    kRhBye = 30,       // TCP rhelper: graceful session end
     kReply = 100,
 };
 

@@ -4073,7 +4073,14 @@ struct Model::Impl {
         for (int side = 0; side < 2; ++side)   // MAYA_MIXED_HELPER: DS4_RHELPER (the lead) / DS4_RHELPER_SERVE (the helper)
             if (const char* v = ds4_env(side ? "DS4_RHELPER_SERVE" : "DS4_RHELPER"); v != nullptr && *v) {
                 (side ? rh_serve : rh_lead) = true;
-                rh_name = v[0] == '/' ? std::string(v) : "/" + std::string(v);
+                if (rh_parse_tcp(v, rh_host, rh_port)) {
+                    rh_tcp = true;
+                    rh_name = v;
+                    if (side) rh_hot = true;   // TCP helper always advertises its VRAM/RAM experts
+                    else { rh_cold = true; rh_direct = false; }   // TCP lead uses normal pinned reqs + service_loop overlap
+                } else {
+                    rh_name = v[0] == '/' ? std::string(v) : "/" + std::string(v);
+                }
             }
         if (rh_lead && rh_serve) {
             err = "DS4_RHELPER and DS4_RHELPER_SERVE: one of them";
@@ -5699,7 +5706,7 @@ struct Model::Impl {
         }
         {
             void* m = nullptr;
-            if (rh_lead) {
+            if (rh_lead && !rh_tcp) {
                 if (!rh_reqs(err)) return false;
             } else {
                 if (cudaHostAlloc(&m, sizeof(Req) * kRing, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -9326,8 +9333,18 @@ struct Model::Impl {
             }
         }
         if (store_request() != 0.0) {   // (--ssd-cache: the RAM store in place of the page cache's read-ahead below)
-            std::vector<std::pair<int, int>> hot, unseen;
-            for (const Warm& w : warm) (w.share > 0 ? hot : unseen).push_back({w.layer, w.e});
+            std::vector<std::pair<int, int>> hot, unseen, skipped_hot;
+            std::vector<int> layer_seen((size_t) g.nl, 0);
+            for (const Warm& w : warm) {
+                if (w.share > 0) {
+                    const int sk = (rh_serve && w.layer >= 0 && w.layer < g.nl) ? rh_skip(w.layer) : 0;
+                    if (sk > 0 && layer_seen[(size_t) w.layer]++ < sk) skipped_hot.push_back({w.layer, w.e});
+                    else hot.push_back({w.layer, w.e});
+                } else {
+                    unseen.push_back({w.layer, w.e});
+                }
+            }
+            if (!skipped_hot.empty()) unseen.insert(unseen.end(), skipped_hot.begin(), skipped_hot.end());
             if (init_store(hot, unseen)) return true;
         }
         if (ram_tier && warm_bytes > 0 && !warm.empty()) {
@@ -17049,47 +17066,56 @@ struct Model::Impl {
         // (a cold lead, DS4_RHELPER_COLD: a request with none of the helper's experts needs nothing from it - its take
         //  of the request is not waited for; it sees a later request in the slot and leaves this one)
         if (rh_cold && rh_lead && hp.empty()) return;
-        const volatile unsigned* f = helper_flags + (hp.empty() ? 0 : kRing) + slot;
-        const double t0 = now_ms();
-        bool ok = true;
-        // (a helper in another engine: its flags only rise, and the lead's GPU reads its sums itself (rh_direct) without
-        //  waiting for this thread - so the flag may already be past seq when this thread gets here: answered, not lost)
-        for (unsigned n = 0; rh_lead ? (int) (*f - seq) < 0 : *f != seq; ++n) {
-            if (helper_dead.load(std::memory_order_relaxed) || ((n & 1023) == 0 && now_ms() - t0 > kHelperWaitMs)) {
-                ok = false;
-                break;
+        if (rh_tcp && rh_lead) {
+            if (rh_tcp_recv_ans(seq, T, rp, hp)) return;
+            // TCP failed or timed out: fall through to local CPU-lane fallback below
+        } else {
+            const volatile unsigned* f = helper_flags + (hp.empty() ? 0 : kRing) + slot;
+            const double t0 = now_ms();
+            bool ok = true;
+            // (a helper in another engine: its flags only rise, and the lead's GPU reads its sums itself (rh_direct) without
+            //  waiting for this thread - so the flag may already be past seq when this thread gets here: answered, not lost)
+            for (unsigned n = 0; rh_lead ? (int) (*f - seq) < 0 : *f != seq; ++n) {
+                if (helper_dead.load(std::memory_order_relaxed) || ((n & 1023) == 0 && now_ms() - t0 > kHelperWaitMs)) {
+                    ok = false;
+                    break;
+                }
+                cpu_relax();
             }
-            cpu_relax();
+            std::atomic_thread_fence(std::memory_order_acquire);
+            st.helper_ms += now_ms() - t0;
+            if (!ok && !helper_dead.exchange(true))
+                std::fprintf(stderr, "ds4: helper CUDA%d: no answer to request %u in %.0f ms - the CPU lane takes its picks "
+                                     "from now on\n", helper_id, seq, now_ms() - t0);
+            if (!ok) st.helper_dead = 1;
+            if (hp.empty()) {
+                if (!ok && (rh_lead || (hd_want && l.hp_all_covered))) rh_fallback_flag(rp, slot, seq, T);
+                return;
+            }
+            const size_t D = (size_t) g.dim;
+            unsigned tmask = 0;
+            for (const auto& pk_ : hp) tmask |= 1u << (pk_.second / kPicks);
+            if (ok && rh_cmp != 0) helper_cmp(l, r, seq, T, hp, ents, tmask);
+            if (ok && rh_cmp != 2) {
+                for (int t = 0; t < T; ++t) {
+                    if (!((tmask >> t) & 1u)) continue;
+                    const float* y = helper_res + ((size_t) slot * kWin + (size_t) t) * D;
+                    float* o = rp.part[t];
+                    if (rp.cpu[t])
+                        for (size_t e = 0; e < D; ++e) o[e] += y[e];
+                    else
+                        for (size_t e = 0; e < D; ++e) o[e] = y[e];
+                    rp.cpu[t] = 1;
+                }
+                st.helper_experts += (int64_t) hp.size();
+                return;
+            }
         }
-        std::atomic_thread_fence(std::memory_order_acquire);
-        st.helper_ms += now_ms() - t0;
-        if (!ok && !helper_dead.exchange(true))
-            std::fprintf(stderr, "ds4: helper CUDA%d: no answer to request %u in %.0f ms - the CPU lane takes its picks "
-                                 "from now on\n", helper_id, seq, now_ms() - t0);
-        if (!ok) st.helper_dead = 1;
-        if (hp.empty()) {
-            if (!ok && (rh_lead || (hd_want && l.hp_all_covered))) rh_fallback_flag(rp, slot, seq, T);
-            return;
-        }
+        // the CPU lane's, as its own picks (hp by expert)
+        {
         const size_t D = (size_t) g.dim;
         unsigned tmask = 0;
         for (const auto& pk_ : hp) tmask |= 1u << (pk_.second / kPicks);
-        if (ok && rh_cmp != 0) helper_cmp(l, r, seq, T, hp, ents, tmask);
-        if (ok && rh_cmp != 2) {
-            for (int t = 0; t < T; ++t) {
-                if (!((tmask >> t) & 1u)) continue;
-                const float* y = helper_res + ((size_t) slot * kWin + (size_t) t) * D;
-                float* o = rp.part[t];
-                if (rp.cpu[t])
-                    for (size_t e = 0; e < D; ++e) o[e] += y[e];
-                else
-                    for (size_t e = 0; e < D; ++e) o[e] = y[e];
-                rp.cpu[t] = 1;
-            }
-            st.helper_experts += (int64_t) hp.size();
-            return;
-        }
-        // the CPU lane's, as its own picks (hp by expert)
         float wv[kWin * kPicks];
         int tok_of[kWin * kPicks];
         int nslots = 0;
@@ -17123,7 +17149,8 @@ struct Model::Impl {
             rp.cpu[t] = 1;
         }
         st.helper_fallback += (int64_t) hp.size();
-        if (rh_lead || (hd_want && l.hp_all_covered)) rh_fallback_flag(rp, slot, seq, T);   // (direct wait: lead GPU waits on helper_flags)
+        if ((rh_lead && !rh_tcp) || (hd_want && l.hp_all_covered)) rh_fallback_flag(rp, slot, seq, T);   // (direct wait: lead GPU waits on helper_flags)
+        }
     }
 
     // DS4_RHELPER_CMP=1 (a debug run; the helper's sums go through the service thread - DS4_RHELPER_DIRECT off): every
@@ -17701,7 +17728,7 @@ struct Model::Impl {
         while (!quit.load(std::memory_order_relaxed)) {
             if (deep) gate_seen = gate.epoch();   // (before the look at the ring: a poke after it ends the sleep at once)
             Req& r = reqs[next % kRing];
-            if (rh_lead) {
+            if (rh_lead && !rh_tcp) {
                 // (a helper in another engine, rh_direct: no GPU waits for this thread, so after a sleep the ring can be a
                 //  whole turn ahead - request `next` is gone from its slot, which holds a later one; a request a GPU does
                 //  wait for is never passed (its GPU publishes nothing after it), so the slot's own request is the next)
@@ -17857,6 +17884,7 @@ struct Model::Impl {
                         st.ahead_rank_hit[rk[e] - 1] += hit;
                     }
                 }
+                if (rh_tcp && rh_lead && hon && !hpicks.empty()) rh_tcp_send_job(li, T, next, r, hpicks);
                 if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, next, T);
                 // the PCIe lane (a decoded token on a layer that streams): the picks it takes leave the CPU lane's, their
                 // copies start now (lane_take)

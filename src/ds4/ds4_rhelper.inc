@@ -18,16 +18,41 @@
     static constexpr unsigned kRhMagic = 0x4d524831u;   // "MRH1"
     static constexpr size_t kRhJobs = 4096;
     bool rh_lead = false, rh_serve = false;
+    bool rh_tcp = false;          // DS4_RHELPER=tcp://host:port or DS4_RHELPER_SERVE=tcp://bind:port (cross-PC LAN)
+    std::string rh_host;
+    int rh_port = 0;
+    bool rh_wire_bf16 = true;     // DS4_RHELPER_BF16=0 disables BF16 compression on TCP rhelper frames
+    bool rh_tcp_ram = true;       // DS4_RHELPER_TCP_RAM=0: helper advertises VRAM experts only (not Linux RAM store)
+    bool rh_tcp_steal_vram = true; // DS4_RHELPER_TCP_STEAL_VRAM=0: only offload lead disk misses, not lead RAM -> helper VRAM
+    std::unique_ptr<part::Conn> rh_conn;
+    bool rh_inflight = false;
+    unsigned rh_inflight_seq = 0;
+    std::vector<float> rh_tx_buf;
+    std::vector<uint16_t> rh_bf16_buf;
     // DS4_RHELPER_COLD=1 (the lead, with a helper that lists its VRAM experts - DS4_RHELPER_HOT=1 there): a lead whose
     // VRAM does not hold every expert leaves the helper the experts of the helper's VRAM that are NOT in its own - picks
     // its CPU lane would compute.  The lead runs as alone (its requests in the block, its GPU waits for the service
     // thread's answer), the service thread sends the helper's picks out and adds its sums to the CPU lane's part.
     bool rh_cold = std::getenv("DS4_RHELPER_COLD") != nullptr && std::atoi(std::getenv("DS4_RHELPER_COLD")) != 0;
-    bool rh_mir() const { return rh_lead && !rh_cold; }   // (the request's mirror and the answers by DMA: not a cold lead's)
+    bool rh_mir() const { return rh_lead && !rh_cold && !rh_tcp; }   // (the request's mirror and the answers by DMA: not a cold/TCP lead's)
+    static bool rh_parse_tcp(const std::string& spec, std::string& host, int& port) {
+        if (spec.rfind("tcp://", 0) != 0) return false;
+        const std::string rest = spec.substr(6);
+        const size_t col = rest.rfind(':');
+        if (col == std::string::npos || col + 1 >= rest.size()) return false;
+        host = rest.substr(0, col);
+        port = std::atoi(rest.substr(col + 1).c_str());
+        return port > 0 && port <= 65535;
+    }
     // (DS4_RHELPER_SKIP_FILE, the helper engine: "layer count" lines, written by the lead of the same start -
     //  DS4_RHELPER_SKIP_OUT - and closed by its "-1 0" line; the helper waits for that line, the lead writes it before
     //  it waits for the helper's list)
     int rh_skip(int il) const {
+        static const int skip_n = [] {
+            const char* v = ds4_env("DS4_RHELPER_SKIP_N");
+            return v != nullptr && *v ? std::max(0, std::atoi(v)) : -1;
+        }();
+        if (skip_n >= 0 && rh_serve) return skip_n;
         static const std::vector<int> sk = [] {
             std::vector<int> v;
             const char* f = std::getenv("DS4_RHELPER_SKIP_FILE");
@@ -65,7 +90,7 @@
     // DS4_RHELPER_ONLY=1 (the hot helper): its GPU holds experts only - no layer's dense weights, no head - so its
     // VRAM takes about twice the hottest experts (it never runs a layer itself)
     bool rh_only() const {
-        static const bool on = std::getenv("DS4_RHELPER_ONLY") != nullptr && std::atoi(std::getenv("DS4_RHELPER_ONLY")) != 0;
+        static const bool on = ds4_env("DS4_RHELPER_ONLY") != nullptr && std::atoi(ds4_env("DS4_RHELPER_ONLY")) != 0;
         return on && rh_serve && rh_hot;
     }
     float* rh_dout = nullptr;   // (the hot helper: its sums on its GPU, copied out by DMA to rh_hres)
@@ -191,6 +216,7 @@
 
     // (the lead, in place of helper_select) the helper takes every expert of a trunk layer this GPU's VRAM leaves over
     bool rh_lead_select(std::string& err) {
+        if (rh_tcp) return rh_tcp_lead_select(err);
         // (a cold lead: this GPU's experts are placed, so the list of its first ones is whole - its end line, which
         //  the helper waits for before it places its own and makes the block this engine maps next)
         if (rh_cold)
@@ -440,6 +466,7 @@
         return true;
     }
     void rh_push(int T, const WinPlan& wp) {
+        if (rh_tcp) return;
         unsigned long long h = rh_hdr->head;
         for (int il = 0; il < g.nl; ++il) {
             if (L[(size_t) il].helper_tab == nullptr) continue;
@@ -677,6 +704,16 @@
     std::array<cudaEvent_t, 16> rh_pev_in{}, rh_pev_done{};
     double rh_pserve_ms = 0;
     void rh_lead_end() {
+        if (rh_tcp) {
+            if (rh_conn && rh_conn->ok()) {
+                std::fprintf(stderr, "ds4: TCP helper %s:%d: waited %.1f ms, %lld experts remote, %lld local CPU lane, %lld fallback\n",
+                             rh_host.c_str(), rh_port, st.helper_ms, (long long) st.helper_experts,
+                             (long long) st.cpu_experts, (long long) st.helper_fallback);
+                rh_conn->send_frame(part::kRhBye, nullptr, 0);
+                rh_conn->close();
+            }
+            return;
+        }
         if (rh_hdr == nullptr) return;
         helper_cmp_end();
         std::fprintf(stderr, "ds4: helper engine: the service thread waited %.1f ms for its answers, %lld experts "
@@ -712,6 +749,7 @@
     }
     // (the helper engine, after its load: every expert in its VRAM) answers one lead until it ends
     bool rhelper_serve(std::string& err) {
+        if (rh_tcp) return rh_tcp_serve(err);
         if (devs.size() != 1) {
             err = "DS4_RHELPER_SERVE: one GPU";
             return false;
@@ -864,5 +902,510 @@
 #ifndef _WIN32
         ::shm_unlink(rh_name.c_str());
 #endif
+        return true;
+    }
+
+    // ---- TCP Remote Expert Helper (Windows Lead <-> Linux Helper over LAN) ----
+    bool rh_tcp_lead_select(std::string& err) {
+        rh_conn = std::make_unique<part::Conn>();
+        const int timeout_ms = [] {
+            if (const char* v = ds4_env("DS4_RHELPER_TIMEOUT_MS")) return std::max(1000, std::atoi(v));
+            if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS")) return std::max(1000, std::atoi(v));
+            return 30000;
+        }();
+        if (const char* v = ds4_env("DS4_RHELPER_BF16")) rh_wire_bf16 = std::atoi(v) != 0;
+        if (const char* v = ds4_env("DS4_RHELPER_TCP_STEAL_VRAM")) rh_tcp_steal_vram = std::atoi(v) != 0;
+        const double t0 = now_ms();
+        while (!rh_conn->connect(rh_host, rh_port, 5000, err)) {
+            if (now_ms() - t0 > (double) timeout_ms) {
+                err = "TCP helper " + rh_host + ":" + std::to_string(rh_port) + ": " + err;
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        rh_conn->set_timeout(timeout_ms);
+        part::Writer w;
+        w.put<int32_t>(g.nl);
+        w.put<int32_t>(g.n_exp);
+        w.put<int32_t>(g.dim);
+        w.put<uint8_t>(rh_wire_bf16 ? 1 : 0);
+        const double trtt0 = now_ms();
+        if (!rh_conn->send_frame(part::kRhHello, w.b.data(), w.b.size())) {
+            err = "TCP helper hello send: " + rh_conn->last_error();
+            return false;
+        }
+        uint32_t op = 0;
+        std::vector<uint8_t> rep;
+        if (!rh_conn->recv_frame(op, rep) || op != part::kRhHello) {
+            err = "TCP helper hello recv: " + rh_conn->last_error();
+            return false;
+        }
+        const double rtt_ms = now_ms() - trtt0;
+        part::Reader r(rep);
+        const int32_t status = r.get<int32_t>();
+        const std::string msg = r.str();
+        const uint8_t h_bf16 = r.get<uint8_t>();
+        const uint32_t nbits = r.get<uint32_t>();
+        const size_t expect = (size_t) g.nl * (size_t) g.n_exp;
+        const uint8_t* hbits = (nbits == expect) ? r.bytes(expect) : nullptr;
+        if (r.bad || status != 0 || hbits == nullptr) {
+            err = "TCP helper refused: " + (msg.empty() ? "bad hello reply" : msg);
+            return false;
+        }
+        rh_wire_bf16 = rh_wire_bf16 && (h_bf16 != 0);
+        unsigned long long from_vram_cold = 0, from_vram_steal = 0, from_ram_cold = 0, skipped_lead = 0;
+        for (Layer& l : L) {
+            if (l.mtp || l.il < 0 || l.il >= g.nl || l.nm != 1) continue;
+            const uint8_t* row = hbits + (size_t) l.il * (size_t) g.n_exp;
+            for (int e = 0; e < l.n_exp; ++e) {
+                const uint8_t hkind = row[e];
+                if (hkind == 0) continue;
+                if (l.slot[(size_t) e] >= 0) {   // never delegate experts already in lead's VRAM
+                    ++skipped_lead;
+                    continue;
+                }
+                const bool lead_in_ram = in_ram(l, e);
+                bool take = false;
+                if (!lead_in_ram) {
+                    // Lead would hit NVMe/SSD (4-6 ms): offload to helper VRAM or helper RAM!
+                    take = true;
+                    if (hkind >= 2) ++from_vram_cold;
+                    else ++from_ram_cold;
+                } else if (hkind >= 2 && rh_tcp_steal_vram) {
+                    // Lead only has it in RAM, helper has it in GPU VRAM: parallel offload!
+                    take = true;
+                    ++from_vram_steal;
+                } else {
+                    ++skipped_lead;
+                }
+                if (take) {
+                    if (l.helper.empty()) l.helper.assign((size_t) l.n_exp, nullptr);
+                    l.helper[(size_t) e] = (uint8_t*) (uintptr_t) hkind;
+                    ++helper_n;
+                }
+            }
+            if (!l.helper.empty()) l.helper_tab = (unsigned long long*) (uintptr_t) 1;
+        }
+        st.helper_held = helper_n;
+        rh_tx_buf.resize((size_t) kWin * (size_t) g.dim);
+        rh_bf16_buf.resize((size_t) kWin * (size_t) g.dim);
+        std::fprintf(stderr,
+                     "ds4: TCP helper %s:%d ready (%s wire, RTT %.2f ms): %lld experts delegated "
+                     "(%llu helper-VRAM cold, %llu helper-VRAM parallel, %llu helper-RAM cold; %llu kept on lead)\n",
+                     rh_host.c_str(), rh_port, rh_wire_bf16 ? "BF16" : "F32", rtt_ms, (long long) helper_n,
+                     from_vram_cold, from_vram_steal, from_ram_cold, skipped_lead);
+        return true;
+    }
+
+    void rh_tcp_send_job(int li, int T, unsigned seq, const Req& r, const std::vector<std::pair<int, int>>& hp) {
+        rh_inflight = false;
+        if (!rh_conn || !rh_conn->ok() || helper_dead.load(std::memory_order_relaxed) || hp.empty()) return;
+        uint32_t tmask = 0;
+        for (const auto& pk_ : hp) tmask |= 1u << (pk_.second / kPicks);
+        part::Writer w;
+        w.put<int32_t>(li);
+        w.put<int32_t>(T);
+        w.put<uint32_t>(seq);
+        w.put<uint32_t>((uint32_t) hp.size());
+        w.put<uint32_t>(tmask);
+        for (const auto& pk_ : hp) {
+            const int t = pk_.second / kPicks;
+            const int i = pk_.second % kPicks;
+            w.put<int32_t>(pk_.first);
+            w.put<int32_t>(t);
+            w.put<float>(r.w[t][i]);
+        }
+        const size_t D = (size_t) g.dim;
+        size_t n_active = 0;
+        for (int t = 0; t < T; ++t) {
+            if (!((tmask >> t) & 1u)) continue;
+            if (rh_wire_bf16) {
+                part::f32_to_bf16(&r.x[t][0], rh_bf16_buf.data() + n_active * D, D);
+            } else {
+                std::memcpy(rh_tx_buf.data() + n_active * D, &r.x[t][0], D * sizeof(float));
+            }
+            ++n_active;
+        }
+        const void* payload = rh_wire_bf16 ? (const void*) rh_bf16_buf.data() : (const void*) rh_tx_buf.data();
+        const size_t pbytes = n_active * D * (rh_wire_bf16 ? sizeof(uint16_t) : sizeof(float));
+        if (!rh_conn->send_frame(part::kRhJob, w.b.data(), w.b.size(), payload, pbytes)) {
+            if (!helper_dead.exchange(true))
+                std::fprintf(stderr, "ds4: TCP helper send failed (%s) - falling back to local CPU lane\n",
+                             rh_conn->last_error().c_str());
+            st.helper_dead = 1;
+            return;
+        }
+        rh_inflight = true;
+        rh_inflight_seq = seq;
+    }
+
+    bool rh_tcp_recv_ans(unsigned seq, int T, Resp& rp, const std::vector<std::pair<int, int>>& hp) {
+        if (!rh_inflight || rh_inflight_seq != seq || !rh_conn || !rh_conn->ok() ||
+            helper_dead.load(std::memory_order_relaxed))
+            return false;
+        rh_inflight = false;
+        const double t0 = now_ms();
+        uint32_t op = 0;
+        std::vector<uint8_t> rep;
+        rh_conn->quickack();
+        const bool got = rh_conn->recv_frame(op, rep) && op == part::kRhAns;
+        st.helper_ms += now_ms() - t0;
+        if (!got) {
+            if (!helper_dead.exchange(true))
+                std::fprintf(stderr, "ds4: TCP helper recv failed (%s) - falling back to local CPU lane\n",
+                             rh_conn->last_error().c_str());
+            st.helper_dead = 1;
+            return false;
+        }
+        part::Reader rd(rep);
+        const uint32_t rseq = rd.get<uint32_t>();
+        const uint32_t tmask = rd.get<uint32_t>();
+        if (rd.bad || rseq != seq) {
+            if (!helper_dead.exchange(true))
+                std::fprintf(stderr, "ds4: TCP helper seq mismatch (got %u, want %u) - falling back to local CPU lane\n",
+                             rseq, seq);
+            st.helper_dead = 1;
+            return false;
+        }
+        const size_t D = (size_t) g.dim;
+        size_t n_active = 0;
+        for (int t = 0; t < T; ++t)
+            if ((tmask >> t) & 1u) ++n_active;
+        const size_t row_bytes = D * (rh_wire_bf16 ? sizeof(uint16_t) : sizeof(float));
+        const uint8_t* raw = rd.bytes(n_active * row_bytes);
+        if (rd.bad || raw == nullptr) {
+            if (!helper_dead.exchange(true))
+                std::fprintf(stderr, "ds4: TCP helper short answer - falling back to local CPU lane\n");
+            st.helper_dead = 1;
+            return false;
+        }
+        size_t idx = 0;
+        for (int t = 0; t < T; ++t) {
+            if (!((tmask >> t) & 1u)) continue;
+            const float* y = nullptr;
+            if (rh_wire_bf16) {
+                part::bf16_to_f32((const uint16_t*) (raw + idx * row_bytes), rh_tx_buf.data(), D);
+                y = rh_tx_buf.data();
+            } else {
+                y = (const float*) (raw + idx * row_bytes);
+            }
+            float* o = rp.part[t];
+            if (rp.cpu[t]) {
+                for (size_t e = 0; e < D; ++e) o[e] += y[e];
+            } else {
+                std::memcpy(o, y, D * sizeof(float));
+            }
+            rp.cpu[t] = 1;
+            ++idx;
+        }
+        st.helper_experts += (int64_t) hp.size();
+        return true;
+    }
+
+    bool rh_tcp_serve(std::string& err) {
+        if (devs.size() != 1) {
+            err = "DS4_RHELPER_SERVE (TCP): one GPU";
+            return false;
+        }
+        if (const char* v = ds4_env("DS4_RHELPER_TCP_RAM")) rh_tcp_ram = std::atoi(v) != 0;
+        if (const char* v = ds4_env("DS4_RHELPER_BF16")) rh_wire_bf16 = std::atoi(v) != 0;
+        cudaSetDevice(devs[0].id);
+        helper_id = devs[0].id;
+        bool ok = cudaStreamCreateWithFlags(&helper_st, cudaStreamNonBlocking) == cudaSuccess &&
+                  (pk.gguf ? gg::prepare(helper_st) : x3::prepare(helper_st));
+        auto dev = [&](size_t b) -> void* {
+            void* p = nullptr;
+            if (!ok || cudaMalloc(&p, align256(b)) != cudaSuccess) {
+                ok = false;
+                return nullptr;
+            }
+            helper_allocs.push_back(p);
+            return p;
+        };
+        const size_t D = (size_t) g.dim, FF = (size_t) g.ff, WE = (size_t) kWin * kPicks;
+        helper_plan = (unsigned long long*) dev(WE * 8);
+        helper_w = (float*) dev(WE * 4);
+        helper_x = (float*) dev((size_t) kWin * D * 4);
+        helper_h = (float*) dev((size_t) kPicks * FF * 4);
+        ok = ok && cudaMemset(helper_h, 0, (size_t) kPicks * FF * 4) == cudaSuccess;
+        helper_hw = (float*) dev(WE * FF * 4);
+        helper_part = (float*) dev(WE * D * 4);
+        helper_grp_ptr = (unsigned long long*) dev(WE * 8);
+        helper_grp_start = (int*) dev((WE + 1) * 4);
+        helper_grp_ent = (int*) dev(WE * 4);
+        helper_n_groups = (int*) dev(4);
+        rh_dout = (float*) dev((size_t) kWin * D * 4);
+        if (!ok || rh_dout == nullptr) {
+            err = "DS4_RHELPER_SERVE (TCP): GPU scratch allocation failed";
+            return false;
+        }
+        // Snapshot each layer's VRAM expert pointer table on host + build residency map (2=VRAM, 1=RAM, 0=none)
+        std::vector<std::vector<unsigned long long>> vtabs((size_t) g.nl);
+        std::vector<uint8_t> hbits((size_t) g.nl * (size_t) g.n_exp, 0);
+        unsigned long long n_vram_tot = 0, n_ram_tot = 0;
+        for (Layer& l : L) {
+            if (l.mtp || l.il < 0 || l.il >= g.nl || l.nm != 1) continue;
+            uint8_t* row = hbits.data() + (size_t) l.il * (size_t) g.n_exp;
+            if (l.vram_tab != nullptr) {
+                vtabs[(size_t) l.il].assign((size_t) l.n_exp, 0ull);
+                if (cudaMemcpy(vtabs[(size_t) l.il].data(), l.vram_tab, (size_t) l.n_exp * 8, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = "DS4_RHELPER_SERVE (TCP): failed reading VRAM table for layer " + std::to_string(l.il);
+                    return false;
+                }
+                for (int e = 0; e < l.n_exp; ++e) {
+                    if (vtabs[(size_t) l.il][(size_t) e] != 0ull) {
+                        row[e] = 2;
+                        ++n_vram_tot;
+                    }
+                }
+            }
+            if (rh_tcp_ram) {
+                for (int e = 0; e < l.n_exp; ++e) {
+                    if (row[e] != 0) continue;
+                    const bool has_ram = (!l.ram.empty() && l.ram[(size_t) e] >= 0) ||
+                                         (store && store->has(l.il, e));
+                    if (has_ram) {
+                        row[e] = 1;
+                        ++n_ram_tot;
+                    }
+                }
+            }
+        }
+        // Pinned host buffers for fast H2D/D2H on GPU picks
+        std::vector<unsigned long long> h_plan(WE, 0ull);
+        std::vector<float> h_w(WE, 0.0f);
+        std::vector<float> h_x((size_t) kWin * (size_t) kMaxDim, 0.0f);
+        std::vector<float> h_vout((size_t) kWin * D, 0.0f);
+        std::vector<float> h_yout((size_t) kWin * D, 0.0f);
+        std::vector<uint16_t> h_bf16((size_t) kWin * D, 0);
+        std::vector<Ent> ents;
+        struct RecvPick { int e, t; float w; };
+        std::vector<RecvPick> vpicks, cpicks;
+
+        rh_conn = std::make_unique<part::Conn>();
+        if (!rh_conn->listen(rh_host, rh_port, err)) return false;
+        std::fprintf(stderr,
+                     "ds4: TCP helper server on %s:%d ready (%llu VRAM experts + %llu RAM experts, %s wire)\n",
+                     rh_host.empty() ? "0.0.0.0" : rh_host.c_str(), rh_port, n_vram_tot, n_ram_tot,
+                     rh_wire_bf16 ? "BF16" : "F32");
+        std::fflush(stderr);
+
+        for (;;) {
+            if (!rh_conn->accept(err)) return false;
+            std::fprintf(stderr, "ds4: TCP helper: lead %s connected\n", rh_conn->peer().c_str());
+            std::fflush(stderr);
+            rh_conn->set_timeout(0);   // idle wait between requests
+            bool session_bf16 = rh_wire_bf16;
+            long long jobs = 0, v_tot = 0, c_tot = 0;
+            double busy_ms = 0.0;
+            uint32_t op = 0;
+            std::vector<uint8_t> in;
+            while (rh_conn->recv_frame(op, in)) {
+                rh_conn->quickack();
+                if (op == part::kRhBye) break;
+                if (op == part::kRhHello) {
+                    part::Reader rd(in);
+                    const int32_t nl = rd.get<int32_t>();
+                    const int32_t nexp = rd.get<int32_t>();
+                    const int32_t dim = rd.get<int32_t>();
+                    const uint8_t l_bf16 = rd.get<uint8_t>();
+                    part::Writer w;
+                    if (rd.bad || nl != g.nl || nexp != g.n_exp || dim != g.dim) {
+                        w.put<int32_t>(1);
+                        w.put_str("model mismatch (nl/n_exp/dim)");
+                        w.put<uint8_t>(0);
+                        w.put<uint32_t>(0);
+                        rh_conn->send_frame(part::kRhHello, w.b.data(), w.b.size());
+                        break;
+                    }
+                    session_bf16 = rh_wire_bf16 && (l_bf16 != 0);
+                    w.put<int32_t>(0);
+                    w.put_str("ok");
+                    w.put<uint8_t>(session_bf16 ? 1 : 0);
+                    w.put<uint32_t>((uint32_t) hbits.size());
+                    if (!rh_conn->send_frame(part::kRhHello, w.b.data(), w.b.size(), hbits.data(), hbits.size())) break;
+                    continue;
+                }
+                if (op != part::kRhJob) break;
+                const double tj0 = now_ms();
+                part::Reader rd(in);
+                const int32_t il = rd.get<int32_t>();
+                const int32_t T = std::max(1, std::min(kWin, (int) rd.get<int32_t>()));
+                const uint32_t seq = rd.get<uint32_t>();
+                const uint32_t np = rd.get<uint32_t>();
+                const uint32_t tmask = rd.get<uint32_t>();
+                if (rd.bad || il < 0 || il >= g.nl || np > (uint32_t) WE) break;
+                Layer& l = L[(size_t) il];
+                vpicks.clear();
+                cpicks.clear();
+                const auto& vt = vtabs[(size_t) il];
+                for (uint32_t k = 0; k < np; ++k) {
+                    const int32_t e = rd.get<int32_t>();
+                    const int32_t t = rd.get<int32_t>();
+                    const float wt = rd.get<float>();
+                    if (e < 0 || e >= l.n_exp || t < 0 || t >= T) continue;
+                    if (!vt.empty() && vt[(size_t) e] != 0ull) vpicks.push_back({e, t, wt});
+                    else cpicks.push_back({e, t, wt});
+                }
+                size_t n_active = 0;
+                for (int t = 0; t < T; ++t)
+                    if ((tmask >> t) & 1u) ++n_active;
+                const size_t row_bytes = D * (session_bf16 ? sizeof(uint16_t) : sizeof(float));
+                const uint8_t* raw = rd.bytes(n_active * row_bytes);
+                if (rd.bad || raw == nullptr) break;
+                size_t aidx = 0;
+                for (int t = 0; t < T; ++t) {
+                    if (!((tmask >> t) & 1u)) continue;
+                    float* dst = h_x.data() + (size_t) t * (size_t) kMaxDim;
+                    if (session_bf16) part::bf16_to_f32((const uint16_t*) (raw + aidx * row_bytes), dst, D);
+                    else std::memcpy(dst, raw + aidx * row_bytes, D * sizeof(float));
+                    ++aidx;
+                }
+                // 1) Launch GPU VRAM picks asynchronously on helper_st FIRST so GPU + CPU overlap!
+                bool gpu_ran = false;
+                if (!vpicks.empty()) {
+                    std::fill(h_plan.begin(), h_plan.begin() + (size_t) T * kPicks, 0ull);
+                    std::fill(h_w.begin(), h_w.begin() + (size_t) T * kPicks, 0.0f);
+                    int cnt[kWin] = {};
+                    for (const auto& vp : vpicks) {
+                        const int slot_i = cnt[vp.t]++;
+                        if (slot_i < l.k_exp) {
+                            h_plan[(size_t) vp.t * kPicks + (size_t) slot_i] = vt[(size_t) vp.e];
+                            h_w[(size_t) vp.t * kPicks + (size_t) slot_i] = vp.w;
+                        }
+                    }
+                    // Copy compact x rows (stride D) and plan/w to GPU
+                    cudaMemcpyAsync(helper_plan, h_plan.data(), (size_t) T * kPicks * 8, cudaMemcpyHostToDevice, helper_st);
+                    cudaMemcpyAsync(helper_w, h_w.data(), (size_t) T * kPicks * 4, cudaMemcpyHostToDevice, helper_st);
+                    for (int t = 0; t < T; ++t) {
+                        if (cnt[t] == 0) continue;
+                        cudaMemcpyAsync(helper_x + (size_t) t * D, h_x.data() + (size_t) t * (size_t) kMaxDim,
+                                        D * sizeof(float), cudaMemcpyHostToDevice, helper_st);
+                    }
+                    cudaMemsetAsync(rh_dout, 0, (size_t) T * D * sizeof(float), helper_st);
+                    if (T > 1) {
+                        gf::MoeWin mw;
+                        mw.plan_ptr = helper_plan;
+                        mw.T = T;
+                        mw.k = l.k_exp;
+                        mw.grp_ptr = helper_grp_ptr;
+                        mw.grp_start = helper_grp_start;
+                        mw.grp_ent = helper_grp_ent;
+                        mw.n_groups = helper_n_groups;
+                        gf::moe_win_group(mw, helper_st);
+                        x3::WinArgs wa;
+                        wa.grp_ptr = helper_grp_ptr;
+                        wa.grp_start = helper_grp_start;
+                        wa.grp_ent = helper_grp_ent;
+                        wa.n_groups = helper_n_groups;
+                        wa.plan_ptr = helper_plan;
+                        wa.plan_w = helper_w;
+                        wa.x = helper_x;
+                        wa.x_stride = D;
+                        wa.h = helper_hw;
+                        wa.part = helper_part;
+                        wa.out = rh_dout;
+                        wa.out_stride = D;
+                        wa.lay = l.lay;
+                        if (l.n_cls > 1) wa.mix = l.mix;
+                        wa.T = T;
+                        wa.k = l.k_exp;
+                        wa.n_embd = g.dim;
+                        wa.n_ff = g.ff;
+                        wa.limit = g.lim;
+                        if (l.lay.fmt == gg::kFmtMXFP4) gg::win_experts(wa, helper_st);
+                        else x3::win_experts(wa, helper_st);
+                    } else {
+                        x3::MoeArgs ma;
+                        ma.plan_ptr = helper_plan;
+                        ma.plan_w = helper_w;
+                        ma.lay = l.lay;
+                        if (l.n_cls > 1) ma.mix = l.mix;
+                        ma.k = l.k_exp;
+                        ma.n_embd = g.dim;
+                        ma.n_ff = g.ff;
+                        ma.limit = g.lim;
+                        if (l.lay.fmt == gg::kFmtMXFP4) {
+                            gg::moe_gate_up(ma, helper_x, helper_h, helper_st);
+                            gg::moe_down(ma, helper_h, nullptr, rh_dout, helper_st);
+                        } else {
+                            x3::moe_gate_up(ma, helper_x, helper_h, helper_st);
+                            x3::moe_down(ma, helper_h, nullptr, rh_dout, helper_st);
+                        }
+                    }
+                    cudaMemcpyAsync(h_vout.data(), rh_dout, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToHost, helper_st);
+                    gpu_ran = true;
+                    v_tot += (long long) vpicks.size();
+                }
+                // 2) Simultaneously compute Linux RAM-store / CPU-lane picks!
+                for (int t = 0; t < T; ++t) {
+                    if ((tmask >> t) & 1u) std::memset(h_yout.data() + (size_t) t * D, 0, D * sizeof(float));
+                }
+                if (!cpicks.empty()) {
+                    std::sort(cpicks.begin(), cpicks.end(), [](const RecvPick& a, const RecvPick& b) {
+                        return a.e != b.e ? a.e < b.e : a.t < b.t;
+                    });
+                    float wv[kWin * kPicks];
+                    int tok_of[kWin * kPicks];
+                    int nslots = 0;
+                    ents.clear();
+                    for (size_t a = 0; a < cpicks.size();) {
+                        Ent en;
+                        en.e = cpicks[a].e;
+                        en.slot0 = nslots;
+                        en.n = 0;
+                        while (a < cpicks.size() && cpicks[a].e == en.e && en.n < kc::kExl3CpuMaxN) {
+                            en.tok[en.n++] = cpicks[a].t;
+                            tok_of[nslots] = cpicks[a].t;
+                            wv[nslots] = cpicks[a].w;
+                            ++nslots;
+                            ++a;
+                        }
+                        ents.push_back(en);
+                    }
+                    if (store && store->covers(l.il)) cpu_experts_store(l, h_x.data(), ents, (size_t) kMaxDim);
+                    else cpu_experts(l, h_x.data(), ents, (size_t) kMaxDim);
+                    for (int sl = 0; sl < nslots; ++sl) {
+                        float* o = h_yout.data() + (size_t) tok_of[sl] * D;
+                        const float* y = c_yd.data() + (size_t) sl * D;
+                        const float wt = wv[sl];
+                        for (size_t e = 0; e < D; ++e) o[e] += wt * y[e];
+                    }
+                    c_tot += (long long) cpicks.size();
+                }
+                // 3) Sync GPU stream and merge VRAM results into h_yout
+                if (gpu_ran) {
+                    cudaStreamSynchronize(helper_st);
+                    for (int t = 0; t < T; ++t) {
+                        if (!((tmask >> t) & 1u)) continue;
+                        float* o = h_yout.data() + (size_t) t * D;
+                        const float* vy = h_vout.data() + (size_t) t * D;
+                        for (size_t e = 0; e < D; ++e) o[e] += vy[e];
+                    }
+                }
+                // 4) Pack active rows (BF16 or F32) and send kRhAns
+                part::Writer aw;
+                aw.put<uint32_t>(seq);
+                aw.put<uint32_t>(tmask);
+                size_t out_idx = 0;
+                for (int t = 0; t < T; ++t) {
+                    if (!((tmask >> t) & 1u)) continue;
+                    const float* src = h_yout.data() + (size_t) t * D;
+                    if (session_bf16) part::f32_to_bf16(src, h_bf16.data() + out_idx * D, D);
+                    else std::memcpy(h_vout.data() + out_idx * D, src, D * sizeof(float));
+                    ++out_idx;
+                }
+                const void* apay = session_bf16 ? (const void*) h_bf16.data() : (const void*) h_vout.data();
+                const size_t abytes = out_idx * D * (session_bf16 ? sizeof(uint16_t) : sizeof(float));
+                if (!rh_conn->send_frame(part::kRhAns, aw.b.data(), aw.b.size(), apay, abytes)) break;
+                busy_ms += now_ms() - tj0;
+                ++jobs;
+            }
+            std::fprintf(stderr,
+                         "ds4: TCP helper: lead disconnected after %lld jobs (%lld VRAM picks, %lld RAM/CPU picks, %.1f ms busy)\n",
+                         jobs, v_tot, c_tot, busy_ms);
+            std::fflush(stderr);
+            rh_conn->close();
+        }
         return true;
     }
