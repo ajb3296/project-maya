@@ -25160,7 +25160,7 @@ struct Model::Impl {
             if (!std::getenv("DS4_COPY_IDLE") || std::atoi(std::getenv("DS4_COPY_IDLE")) != 0)
                 why = "the copy-idle events (DS4_COPY_IDLE=0 turns them off)";
         }
-        else if (helper_n > 0) why = "a helper engine";
+        else if (helper_n > 0 && !rh_tcp) why = "a helper engine";
         else if (part_link()) why = "a pool link";
         else if (prof_on) why = "DS4_PROF";
         else if (dump_h != nullptr || dump_l != nullptr || acc_dump != nullptr) why = "a dump";
