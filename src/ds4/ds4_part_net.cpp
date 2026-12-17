@@ -79,7 +79,7 @@ void tune(sock_t s) {
 #endif
     int buf_mb = 8;
     if (const char* v = std::getenv("MAYA_POOL_SOCKBUF_MB"))
-        buf_mb = std::max(1, std::min(64, std::atoi(v)));
+        buf_mb = (std::max)(1, (std::min)(64, std::atoi(v)));
     int buf = buf_mb << 20;
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*) &buf, sizeof buf);
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*) &buf, sizeof buf);
