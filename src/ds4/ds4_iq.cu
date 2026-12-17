@@ -131,12 +131,36 @@ __device__ __forceinline__ void load_tab(uint32_t* tab) {
 #else
 #define DS4_IQ_STRICT_FP 0
 #endif
+__device__ __forceinline__ uint16_t ld_u16_evict(const void* p) {
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint16_t v;
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u16 %0, [%1], %2;"
+        : "=h"(v) : "l"(p), "l"(pol));
+    return v;
+#else
+    return *(const uint16_t*) p;
+#endif
+}
+__device__ __forceinline__ uint32_t ld_u32_evict(const void* p) {
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t v;
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u32 %0, [%1], %2;"
+        : "=r"(v) : "l"(p), "l"(pol));
+    return v;
+#else
+    return *(const uint32_t*) p;
+#endif
+}
 __device__ __forceinline__ uint32_t ld2(const uint8_t* p) {   // 4 bytes from a 2-byte aligned address
     const uint16_t* q = (const uint16_t*) p;
-    return (uint32_t) q[0] | ((uint32_t) q[1] << 16);
+    return (uint32_t) ld_u16_evict(q) | ((uint32_t) ld_u16_evict(q + 1) << 16);
 }
-__device__ __forceinline__ uint32_t ld4(const uint8_t* p) { return *(const uint32_t*) p; }
-__device__ __forceinline__ float h2f(const uint8_t* p) { return __half2float(__ushort_as_half(*(const uint16_t*) p)); }
+__device__ __forceinline__ uint32_t ld4(const uint8_t* p) { return ld_u32_evict(p); }
+__device__ __forceinline__ float h2f(const uint8_t* p) { return __half2float(__ushort_as_half(ld_u16_evict(p))); }
 // 7 sign bits (bits 0..6 of v) -> the 8 signs, bit 7 their parity (ggml's ksigns_iq2xs)
 __device__ __forceinline__ uint32_t ksigns8(uint32_t v) {
     v &= 127u;

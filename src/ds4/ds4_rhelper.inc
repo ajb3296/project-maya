@@ -1044,15 +1044,16 @@
     void rh_tcp_send_prefetch(int li, const Req& r, int T) {
         if (!rh_tcp_prefetch || !rh_conn || !rh_conn->ok() || helper_dead.load(std::memory_order_relaxed)) return;
         int32_t ebuf[8];
-        for (int a = 1; a <= 1; ++a) {   // next layer (li + 1): highest accuracy (~80-90%)
+        for (int a = 1; a <= 2; ++a) {   // L+1 (up to 6) + L+2 (up to 3) predictive RAM->GPU prefetch
             const int j = li + a;
-            const int m = std::min(r.na[a - 1], kAhead1);
+            const int m = std::min(r.na[a - 1], a == 1 ? kAhead1 : kPicks);
             if (m <= 0 || j < 0 || j >= g.nl || j >= (int) L.size()) continue;
             const Layer& n = L[(size_t) j];
             if (n.helper.empty() || n.mtp || n.nm != 1) continue;
+            const uint32_t max_cnt = a == 1 ? 6u : 3u;
             uint32_t cnt = 0;
-            for (int t = 0; t < T && cnt < 8; ++t) {
-                for (int i = 0; i < m && cnt < 8; ++i) {
+            for (int t = 0; t < T && cnt < max_cnt; ++t) {
+                for (int i = 0; i < m && cnt < max_cnt; ++i) {
                     const int e = r.ahead[t][(a - 1) * kAhead1 + i];
                     if (e < 0 || e >= n.n_exp) continue;
                     // Only prefetch experts in helper's RAM store (hkind == 1); permanent VRAM (== 2) needs no DMA
@@ -1258,7 +1259,7 @@
                 if (l.lay.fmt == gg::kFmtMXFP4 && l.n_cls == 1) stage_blob = std::max(stage_blob, align256(l.blob));
             }
             if (stage_blob > 0) {
-                for (int try_n : {16, 12, 8, 4, 2, 1}) {
+                for (int try_n : {64, 48, 32, 24, 16, 12, 8, 4, 2, 1}) {
                     void* p = nullptr;
                     if (cudaMalloc(&p, (size_t) try_n * stage_blob) == cudaSuccess && p != nullptr) {
                         rh_stage = (uint8_t*) p;
@@ -1306,13 +1307,14 @@
                 if (sslots[(size_t) s].layer == layer && sslots[(size_t) s].e == e) return s;
             return -1;
         };
-        auto pick_victim_slot = [&](int protect_layer) -> int {
+        auto pick_victim_slot = [&](int protect_layer, int protect_layer2 = -1) -> int {
             int best = -1;
             for (int pass = 0; pass < 2 && best < 0; ++pass) {
                 for (int s = 0; s < rh_stage_n; ++s) {
                     const auto& sl = sslots[(size_t) s];
                     if (sl.in_use) continue;
-                    if (pass == 0 && sl.layer == protect_layer) continue;
+                    if (pass == 0 && (sl.layer == protect_layer || (protect_layer2 >= 0 && sl.layer == protect_layer2)))
+                        continue;
                     if (best < 0 || sl.stamp < sslots[(size_t) best].stamp) best = s;
                 }
             }
@@ -1392,7 +1394,7 @@
                         const uint32_t cnt = rd.get<uint32_t>();
                         if (!rd.bad && pl >= 0 && pl < g.nl && store->covers(pl) &&
                             L[(size_t) pl].lay.fmt == gg::kFmtMXFP4 && L[(size_t) pl].n_cls == 1) {
-                            const uint32_t lim = std::min<uint32_t>(cnt, (uint32_t) std::min(6, rh_stage_n));
+                            const uint32_t lim = std::min<uint32_t>(cnt, (uint32_t) std::min(8, rh_stage_n));
                             for (uint32_t k = 0; k < lim; ++k) {
                                 const int32_t pe = rd.get<int32_t>();
                                 if (rd.bad || pe < 0 || pe >= L[(size_t) pl].n_exp) break;
@@ -1401,7 +1403,7 @@
                                     sslots[(size_t) ex].stamp = ++stage_clock;
                                     continue;
                                 }
-                                const int vic = pick_victim_slot(pl);
+                                const int vic = pick_victim_slot(pl, pl > 0 ? pl - 1 : -1);
                                 if (vic < 0) continue;
                                 const int sto = store->acquire(pl, pe);
                                 if (sto < 0) continue;

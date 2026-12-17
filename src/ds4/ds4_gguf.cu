@@ -143,6 +143,13 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
 __device__ __forceinline__ uint4 bf_ldcs(const uint16_t* p) {
 #if defined(MAYA_USE_HIP)
     return *(const uint4*) p;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint4 v;
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
+    return v;
 #else
     return __ldcs((const uint4*) p);
 #endif
