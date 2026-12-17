@@ -90,24 +90,29 @@ results. See [the prompt format notes](deepseek-prompt-format.md) for API detail
 | --- | ---: | --- |
 | **[DeepSeek V4.1 · Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF)** (`deepseek-maya-s`), Project Maya's own quant (default): the experts in 2-3 bits, 92.6% the same next token as the original | 340 GB, with the Engram tables (Q6_K) | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | **[DeepSeek V4.1 · Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF)** (`deepseek-maya-xs`): the experts in ~1.6 bits, with its own 2-bit drafter - the whole model in a 128 GB PC's memory (the Engram tables stay on the SSD) | 277 GB, with the Engram tables (Q6_K) | the same |
-| unsloth's [UD-IQ1_M GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) (`--ds4-quant gguf-iq1_m`): for PCs with about 150 GB of VRAM + RAM | 301 GB, with Maya's n-gram tables | the same |
-| unsloth's [UD-IQ3_S GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) (`--ds4-quant gguf-iq3_s`): close to Q8's quality, for PCs with about 270 GB of VRAM + RAM; shares its n-gram tables with Maya's quants | 424 GB, with the n-gram tables | the same |
-| unsloth's [UD-Q8_K_XL GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) (`--ds4-quant gguf-q8`; DeepSeek's own formats): the closest to the original, for PCs with about 310 GB of VRAM + RAM | 467 GB, with Maya's n-gram tables | the same |
 | turboderp's [EXL3 2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw) + the same Engram tables (`--ds4-quant exl3-2.25`: the smallest EXL3, ~160 GB of VRAM + RAM; its vision tower is DeepSeek's own, shared with the GGUFs) | 362 GB | the same |
 | LibertAIDAI's [EXL3 2.9 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) + DeepSeek's Engram tables | 414 GB | NVIDIA from Volta (V100) on; pictures from RTX 30 / A100 on; and AMD |
 | LibertAIDAI's [EXL3 3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw) + the same Engram tables (`--ds4-quant exl3-3.5`: closer to the original, ~280 GB of VRAM + RAM) | 461 GB | the same |
-| orcarouter's [Abliterated GGUFs](https://huggingface.co/orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF), the model with its refusals removed: Mix-128G (`--ds4-quant abliterated-128g`, ~114 GB of VRAM + RAM) or Mix-256G (`abliterated-256g`, ~236 GB); `abliterated` picks the one your PC holds. Their n-gram table is left out and Maya's Q6_K tables are read instead (once for both). A gated repo: accept its terms, then `HF_TOKEN` or `hf auth login` | 275 / 397 GB, with the 161 GB of n-gram tables shared with Maya's DeepSeek quants (downloaded once) | NVIDIA from Volta (V100) on (AMD not tried yet) |
+
+Third-party 1017 GGUFs (unsloth's 1017 UD GGUFs and orcarouter's abliterated Mix-128G / Mix-256G) are no longer listed
+in the setup picker or the Models page; they still work when added by name (`--ds4-quant`) or by hand, and existing
+installs keep working. For a new install, use DeepSeek-V4.1-Flash-1214 below (Maya's own files, with the
+refusal-direction switch).
 
 ### DeepSeek-V4.1-Flash-1214 in unsloth's GGUFs
 
 The newer checkpoint, [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), runs
-on the same engine and has its own entry in the setup's list and on the Models page. Maya's own Maya-XS comes first
-and is recommended. Below it are all nine of unsloth's GGUFs from
+on the same engine and has its own entry in the setup's list and on the Models page. Maya's own Maya-XS and Maya-S
+come first (Maya-XS recommended). Below them are unsloth's five listed GGUFs (UD-IQ3_XXS to UD-Q8_K_XL) from
 [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), smallest
 first, every file pinned and checked. For each of them the setup downloads only unsloth's model files: the n-gram
 tables (Q6_K, 161 GB, one copy shared by all of them), the 2-bit DSpark drafter and the BF16 vision tower come from
 [Maya's 1214 repo](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF). Pick
-DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-ud-iq1_m`.
+DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-ud-iq3_s`.
+
+unsloth's smaller 1214 GGUFs (`UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-Q2_K_XL`) are no longer listed in the setup
+picker or the Models page; they still work when added by name (`--model deepseek-1214-ud-*` / `--ds4-quant`) or by
+hand, and existing installs keep working.
 
 Maya-XS of 1214 answers with the web page's Balanced sampling by default (temperature 0.6, top-p 0.95, top-k 20,
 min-p 0). Unsloth's 1214 files and every other DeepSeek file keep
@@ -115,11 +120,7 @@ DeepSeek's own (temperature 1.0, top-p 1.0); a request that names its own values
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| unsloth's UD-IQ1_S (`deepseek-1214-ud-iq1_s`): about 123 GB of VRAM + RAM | 284 GB, with Maya's n-gram tables | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
-| unsloth's UD-IQ1_M (`deepseek-1214-ud-iq1_m`): about 140 GB of VRAM + RAM | 301 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-IQ2_XXS (`deepseek-1214-ud-iq2_xxs`): about 166 GB of VRAM + RAM | 327 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-Q2_K_XL (`deepseek-1214-ud-q2_k_xl`): about 200 GB of VRAM + RAM | 361 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-IQ3_XXS (`deepseek-1214-ud-iq3_xxs`): about 234 GB of VRAM + RAM | 395 GB, with Maya's n-gram tables | the same |
+| unsloth's UD-IQ3_XXS (`deepseek-1214-ud-iq3_xxs`): about 234 GB of VRAM + RAM | 395 GB, with Maya's n-gram tables | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | unsloth's UD-IQ3_S (`deepseek-1214-ud-iq3_s`): about 263 GB of VRAM + RAM | 424 GB, with Maya's n-gram tables | the same |
 | unsloth's UD-Q3_K_XL (`deepseek-1214-ud-q3_k_xl`): about 283 GB of VRAM + RAM | 444 GB, with Maya's n-gram tables | the same |
 | unsloth's UD-Q4_K_XL (`deepseek-1214-ud-q4_k_xl`): about 298 GB of VRAM + RAM | 459 GB, with Maya's n-gram tables | the same |
