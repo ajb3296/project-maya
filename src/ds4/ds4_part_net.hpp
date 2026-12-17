@@ -32,7 +32,13 @@ enum Op : uint32_t {
     kSync = 17,
     kBye = 18,
     kShm = 19,       // a front on the part's own PC: the name and size of the shared memory its chunks' rows go through
-    kChunkShm = 20,  // a chunk whose rows wait in a slot of that memory: the slot, the bytes, then kChunk's header
+    kChunkShm = 20,    // a chunk whose rows wait in a slot of that memory: the slot, the bytes, then kChunk's header
+    kSeqBind = 21,     // --parallel: switch active conversation seq_bind(s) on part
+    kStepMulti = 22,   // --parallel: batched multi-seq step (step_multi / step_multi_spec)
+    kSampleMulti = 23, // --parallel: sample row i of last step_multi on part
+    kVerifyMulti = 24, // --parallel: verify_multi for run i of last step_multi_spec on part
+    kDraftMulti = 25,  // --parallel: draft_multi for n conversations on part in one RTT
+    kPipeSubmit = 26,  // --parallel + MAYA_DS4_PIPE=1: async pipelined micro-batch step with inline per-row sampling
     kReply = 100,
 };
 

@@ -341,7 +341,21 @@ public:
     /// waits for that step, the conversations' positions past it; then pipe_sample(slot, i, ...) for each row i as
     /// sample_multi's.  No drafter rings are seeded (a conversation drafting alone later seeds them as it goes).  While a
     /// slot is in flight nothing else may use the model; the bound conversation stays bound.
+    struct PipeSampleSpec {
+        float temperature = 0.0f;
+        float top_p = 1.0f;
+        int top_k = 0;
+        float min_p = 0.0f;
+        uint64_t seed = 0;
+        uint64_t counter = 0;
+        int pen_n = 0;
+        float pen_repeat = 1.0f;
+        float pen_freq = 0.0f;
+        float pen_present = 0.0f;
+    };
     bool pipe_ready() const;
+    /// Optional per-row sampling parameters for remote-pool pipelined steps (ignored on local multi-GPU splits).
+    void pipe_set_samples(const PipeSampleSpec* specs, int n);
     bool pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err);
     bool pipe_complete(int slot, std::string& err);
     // (layers on the CPU lane) the expert cache's tick is due; pipe_tick runs it - with no pipelined step in flight
@@ -437,6 +451,8 @@ public:
     /// MAYA_MIXED_FRONT: this engine holds only the trunk's first layers, a second engine the rest (two GPUs of one
     /// PC): no pictures, log-probabilities or --parallel through it.
     bool pool_front() const;
+    /// True while connected to a remote part server (--remote-part).
+    bool pool_link() const;
     /// The front's link failed (MAYA_MIXED_FRONT): the engine ends after the request (broken() is true).
     bool pool_lost() const;
     /// --mixed-plan: how many of the trunk's first layers (weights and every expert) fit the free VRAM of the first

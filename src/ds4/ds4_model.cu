@@ -507,6 +507,7 @@ struct Pack {
             }
             std::string line;
             while (std::getline(f, line)) {
+                while (!line.empty() && line.back() == '\r') line.pop_back();
                 const size_t sp = line.find(' ');
                 if (sp == std::string::npos) continue;
                 kv[line.substr(0, sp)] = line.substr(sp + 1);
@@ -548,6 +549,19 @@ struct Pack {
             t.emplace(name, std::move(x));
         }
         std::fclose(f);
+        if (!files.empty()) {
+            const os::fd_t probe = os::open_ro(model_dir + "/" + files[0]);
+            if (probe != os::kBadFd) {
+                os::close_fd(probe);
+            } else {
+                const std::string parent = d + "/..";
+                const os::fd_t fallback = os::open_ro(parent + "/" + files[0]);
+                if (fallback != os::kBadFd) {
+                    os::close_fd(fallback);
+                    model_dir = parent;
+                }
+            }
+        }
         for (const std::string& fn : files) {
             const std::string p = model_dir + "/" + fn;
             const os::fd_t fd = os::open_ro(p);
@@ -2754,6 +2768,7 @@ struct Model::Impl {
         warm_end();
         eg_ahead_end();   // (its reads in flight: done before the reader stops)
         eg_io.stop();   // (its threads write into h_eg)
+        part_bf16_free();
         for (auto& w : workers) w->stop();
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
@@ -11167,6 +11182,12 @@ struct Model::Impl {
     }
     void seq_bind(int s) {
         if (sqs.empty() || s == sq_bound || s < 0 || s >= (int) sqs.size()) return;
+        if (part_link()) {
+            part::Writer w;
+            w.put<int32_t>(s);
+            part_mirror(part::kSeqBind, w);
+            part_pre.have = false;
+        }
         seq_park();
         sq_bound = s;
         seq_point(s);
@@ -19723,6 +19744,17 @@ struct Model::Impl {
         }
         const double t0 = now_ms();
         drafts_q = false;
+        if (part_link()) {
+            const bool ok = part_draft_multi(sv, ys, n, out, conf, err);
+            for (int c = 0; c < n && max_drafts > 0; ++c)
+                if ((int) out[(size_t) c].size() > max_drafts) {
+                    out[(size_t) c].resize((size_t) max_drafts);
+                    conf[(size_t) c].resize((size_t) max_drafts);
+                }
+            st.draft_ms += now_ms() - t0;
+            st.drafts_rounds += n;
+            return ok;
+        }
         seq_park();   // (every conversation's position in sqs)
         const bool ok = draft_multi_(sv, ys, n, out, conf, err);
         seq_unpark();
@@ -26959,6 +26991,10 @@ struct Model::Impl {
         return on;
     }
     bool pipe_ready() const {
+        if (part_link()) {
+            return pipe_setting() && !sqs.empty() && !lend_broken && helper_n == 0 &&
+                   dump_h == nullptr && dump_d == nullptr;
+        }
         if (!pipe_setting() || sqs.empty() || par || lend_broken || groups.size() < 2 || helper_n > 0 ||
             dump_h != nullptr || dump_d != nullptr)
             return false;
@@ -27060,6 +27096,7 @@ struct Model::Impl {
     }
     // one token into each of n conversations in slot s's step, queued behind the other slot's without waiting for it
     bool pipe_submit(int s, const int* sv, const int* tv, int n, std::string& err) {
+        if (part_link()) return part_pipe_submit(s, sv, tv, n, err);
         if (!pipe_ready()) {
             err = "pipelined decode is off (MAYA_DS4_PIPE=1, a layer split, every trunk layer host-free on its GPU)";
             return false;
@@ -27160,6 +27197,7 @@ struct Model::Impl {
     }
     // slot s's step done: its conversations' positions past their token (its rows' logits for pipe_sample)
     bool pipe_complete(int s, std::string& err) {
+        if (part_link() || part_pslot[0].live || part_pslot[1].live) return part_pipe_complete(s, err);
         if (s < 0 || s > 1) {
             err = "pipelined decode: slot " + std::to_string(s);
             return false;
@@ -27189,6 +27227,7 @@ struct Model::Impl {
     // row's token from slot s's completed step, as sample_multi's - on the pick stream, after the step's head
     int pipe_sample(int s, int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
                     uint64_t counter) {
+        if (part_link()) return part_pipe_sample(s, row);
         if (s < 0 || s > 1) return -1;
         const PipeSlot& p = pslot[s];
         if (p.live || row < 0 || row >= (int) p.seqs.size() || pipe_st == nullptr) return -1;
@@ -27341,7 +27380,21 @@ struct Model::Impl {
             if (b->live) eg_finish(*b);
         st.engram_ms += (double) (eg_wait_ns.load() - eg_w0) / 1e6;
         eg_stats();
-        if (ok) {
+        if (ok && part_link()) {
+            ok = part_step_runs_out(sv, toks, lens, n, spec, wp, T, err);
+            if (ok) {
+                for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
+                st.tokens += T;
+                cache_tick(T);
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    SeqState& q = sqs[(size_t) sv[i]];
+                    if ((int64_t) q.toks.size() > q.pos) q.toks.resize((size_t) q.pos);
+                    if ((int64_t) q.ctoks.size() > q.pos) q.ctoks.resize((size_t) q.pos);
+                }
+                mruns.clear();
+            }
+        } else if (ok) {
             Dev& d = devs[(size_t) head_dev];
             cudaSetDevice(d.id);
             const double th = now_ms();
@@ -27403,6 +27456,8 @@ struct Model::Impl {
     // seeded with the kept rows' taps.  drafts: run i's tokens after y (its rows - 1 of them)
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
+        if (part_link())
+            return part_verify_multi(i, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
         if (i < 0 || i >= (int) mruns.size() || !mruns[(size_t) i].open) {
             err = "verify_multi: no verify window " + std::to_string(i);
             return false;
@@ -27551,6 +27606,7 @@ struct Model::Impl {
         q.slot_held = false;
     }
     int sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
+        if (part_link()) return part_sample_multi(row, temperature, top_p, top_k, min_p, seed, counter);
         if (row < 0 || row >= (int) mrows.size() || row >= n_logits) return -1;
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
@@ -27814,6 +27870,7 @@ bool Model::part_serve(const std::string& bind_host, int port, std::string& err)
 bool Model::rhelper_serve(std::string& err) { return p_->rhelper_serve(err); }
 std::string Model::pool_line() const { return p_->pc != nullptr && !p_->part_srv ? p_->part_stats() : std::string(); }
 bool Model::pool_front() const { return p_->front_only; }
+bool Model::pool_link() const { return p_->part_link(); }
 bool Model::pool_lost() const { return p_->front_dead; }
 int Model::mixed_plan(const std::string& pack, int reserve_mib, double margin_gb, std::string& msg, std::string& err) {
     Pack pk;
@@ -28144,6 +28201,10 @@ bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* 
     return p_->step_runs(seqs, toks, lens, n, true, err);
 }
 bool Model::pipe_ready() const { return p_->pipe_ready(); }
+void Model::pipe_set_samples(const PipeSampleSpec* specs, int n) {
+    if (specs == nullptr || n <= 0) p_->part_pipe_specs.clear();
+    else p_->part_pipe_specs.assign(specs, specs + n);
+}
 bool Model::pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err) {
     return p_->pipe_submit(slot, seqs, tokens, n, err);
 }

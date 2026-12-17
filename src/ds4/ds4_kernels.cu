@@ -6278,5 +6278,32 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
     }
 }
 
+namespace {
+__global__ void pack_f32_to_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (size_t) gridDim.x * blockDim.x) {
+        dst[i] = f2bf16(src[i]);
+    }
+}
+__global__ void unpack_bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (size_t) gridDim.x * blockDim.x) {
+        dst[i] = bf16f(src[i]);
+    }
+}
+}  // namespace
+
+void pack_f32_to_bf16(const float* src, uint16_t* dst, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    const unsigned blocks = (unsigned) std::min<size_t>((n + kThreads - 1) / kThreads, 65535);
+    pack_f32_to_bf16_kernel<<<blocks, kThreads, 0, s>>>(src, dst, n);
+}
+
+void unpack_bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    const unsigned blocks = (unsigned) std::min<size_t>((n + kThreads - 1) / kThreads, 65535);
+    unpack_bf16_to_f32_kernel<<<blocks, kThreads, 0, s>>>(src, dst, n);
+}
+
 }  // namespace maya::ds4
 

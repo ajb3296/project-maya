@@ -680,4 +680,9 @@ private:
 void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, int mi, unsigned seq, void* scratch,
                     cudaStream_t s, const ArAux& aux);
 
+/// Pack n F32 values to BF16 (round-to-nearest-even) on device for 2x smaller PCIe D2H / network hand-offs.
+void pack_f32_to_bf16(const float* src, uint16_t* dst, size_t n, cudaStream_t s);
+/// Unpack n BF16 values to F32 on device after 2x smaller PCIe H2D.
+void unpack_bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
+
 }  // namespace maya::ds4

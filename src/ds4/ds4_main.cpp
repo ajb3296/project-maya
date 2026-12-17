@@ -40,7 +40,15 @@
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
 
+#if __has_include(<cuda_profiler_api.h>)
 #include <cuda_profiler_api.h>
+#else
+#include <cuda_runtime_api.h>
+extern "C" {
+cudaError_t cudaProfilerStart(void);
+cudaError_t cudaProfilerStop(void);
+}
+#endif
 
 // the commit and the release this binary was built from (--version, the --verbose "ds4: build" line):
 // cmake/build_id.cmake writes them at every build
@@ -2653,16 +2661,31 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::vector<char> closing;
         };
         std::deque<PipeGroup> pipe_q;   // in flight, oldest first (two at most)
-        const int pipe_min = std::max(2, env_count("MAYA_DS4_PIPE_MIN", 4));
+        const int pipe_min = std::max(2, env_count("MAYA_DS4_PIPE_MIN", m.pool_link() ? 2 : 4));
         const auto pipe_put = [&](const std::vector<Act*>& grp) -> bool {
             PipeGroup pg;
             pg.slot = pipe_q.empty() ? 0 : pipe_q.back().slot ^ 1;
             std::vector<int> sv, tv;
+            std::vector<maya::ds4::Model::PipeSampleSpec> specs;
+            specs.reserve(grp.size());
             for (Act* a : grp) {
                 sv.push_back(a->seq);
                 tv.push_back(a->tok);
                 pg.closing.push_back(close_think(*a) ? 1 : 0);
+                maya::ds4::Model::PipeSampleSpec sp;
+                sp.temperature = a->r.temperature;
+                sp.top_p = a->r.top_p;
+                sp.top_k = a->r.top_k;
+                sp.min_p = a->r.min_p;
+                sp.seed = a->r.seed;
+                sp.counter = a->counter;
+                sp.pen_n = a->r.pen_n < 0 ? INT_MAX : a->r.pen_n;
+                sp.pen_repeat = std::isfinite(a->r.pen_repeat) && a->r.pen_repeat > 0.0f ? a->r.pen_repeat : 1.0f;
+                sp.pen_freq = std::isfinite(a->r.pen_freq) ? a->r.pen_freq : 0.0f;
+                sp.pen_present = std::isfinite(a->r.pen_present) ? a->r.pen_present : 0.0f;
+                specs.push_back(sp);
             }
+            m.pipe_set_samples(specs.data(), (int) specs.size());
             if (!m.pipe_submit(pg.slot, sv.data(), tv.data(), (int) grp.size(), err)) {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 fault_why = err;
@@ -4352,10 +4375,7 @@ int main(int argc, char** argv) {
         std::printf("MIXED_PLAN %d %s\n", k, msg.c_str());
         return 0;
     }
-    if (!o.remote_part.empty() && o.seqs > 1) {
-        std::fprintf(stderr, "maya-ds4: --remote-part runs one conversation: --parallel %d is not covered\n", o.seqs);
-        return 2;
-    }
+    // --remote-part supports --parallel N (both PCs must pass the same --parallel N; MAYA_DS4_PIPE=1 overlaps them)
     if (o.pack.empty() || (!serve_mode && part_port == 0 && ids_s.empty() && enc_rgb.empty() && ppl.empty() && prof_run.empty() &&
                            spec_eval_path.empty())) {
         usage();
