@@ -1109,6 +1109,8 @@
         }
         if (const char* v = ds4_env("DS4_RHELPER_TCP_RAM")) rh_tcp_ram = std::atoi(v) != 0;
         if (const char* v = ds4_env("DS4_RHELPER_BF16")) rh_wire_bf16 = std::atoi(v) != 0;
+        bool rh_gpu_stream = true;
+        if (const char* v = ds4_env("DS4_RHELPER_GPU_STREAM")) rh_gpu_stream = std::atoi(v) != 0;
         cudaSetDevice(devs[0].id);
         helper_id = devs[0].id;
         bool ok = cudaStreamCreateWithFlags(&helper_st, cudaStreamNonBlocking) == cudaSuccess &&
@@ -1182,11 +1184,36 @@
         struct RecvPick { int e, t; float w; };
         std::vector<RecvPick> vpicks, cpicks;
 
+        // Allocate small GPU staging slots on helper GPU to stream Linux GPU-pinned RAM-store experts over PCIe
+        // instead of computing them on slow host CPU (e.g. i7-6700K)!
+        uint8_t* rh_stage = nullptr;
+        size_t stage_blob = 0;
+        int rh_stage_n = 0;
+        if (rh_gpu_stream && rh_tcp_ram && store) {
+            for (const Layer& l : L) {
+                if (l.mtp || l.il < 0 || l.il >= g.nl || l.nm != 1) continue;
+                if (l.lay.fmt == gg::kFmtMXFP4 && l.n_cls == 1) stage_blob = std::max(stage_blob, align256(l.blob));
+            }
+            if (stage_blob > 0) {
+                for (int try_n : {8, 4, 2, 1}) {
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, (size_t) try_n * stage_blob) == cudaSuccess && p != nullptr) {
+                        rh_stage = (uint8_t*) p;
+                        rh_stage_n = try_n;
+                        helper_allocs.push_back(p);
+                        break;
+                    }
+                    cudaGetLastError();   // clear OOM before retrying smaller count
+                }
+            }
+        }
         rh_conn = std::make_unique<part::Conn>();
         if (!rh_conn->listen(rh_host, rh_port, err)) return false;
         std::fprintf(stderr,
-                     "ds4: TCP helper server on %s:%d ready (%llu VRAM experts + %llu RAM experts, %s wire)\n",
+                     "ds4: TCP helper server on %s:%d ready (%llu VRAM experts + %llu RAM experts, "
+                     "RAM->GPU stream %d slots / %.0f MB, %s wire)\n",
                      rh_host.empty() ? "0.0.0.0" : rh_host.c_str(), rh_port, n_vram_tot, n_ram_tot,
+                     rh_stage_n, (double) rh_stage_n * (double) stage_blob / (1024.0 * 1024.0),
                      rh_wire_bf16 ? "BF16" : "F32");
         std::fflush(stderr);
 
@@ -1196,8 +1223,8 @@
             std::fflush(stderr);
             rh_conn->set_timeout(0);   // idle wait between requests
             bool session_bf16 = rh_wire_bf16;
-            long long jobs = 0, v_tot = 0, c_tot = 0;
-            double busy_ms = 0.0;
+            long long jobs = 0, v_tot = 0, s_tot = 0, c_tot = 0, last_log_jobs = 0;
+            double busy_ms = 0.0, last_log_ms = now_ms();
             uint32_t op = 0;
             std::vector<uint8_t> in;
             while (rh_conn->recv_frame(op, in)) {
@@ -1261,26 +1288,34 @@
                     else std::memcpy(dst, raw + aidx * row_bytes, D * sizeof(float));
                     ++aidx;
                 }
-                // 1) Launch GPU VRAM picks asynchronously on helper_st FIRST so GPU + CPU overlap!
-                bool gpu_ran = false;
-                if (!vpicks.empty()) {
+                for (int t = 0; t < T; ++t) {
+                    if ((tmask >> t) & 1u) std::memset(h_yout.data() + (size_t) t * D, 0, D * sizeof(float));
+                }
+                // Helper lambda: execute a batch of (device_ptr, t, w) picks on helper GPU and add into h_yout
+                struct GpuPick { unsigned long long addr; int t; float w; };
+                std::vector<GpuPick> gbatch;
+                bool x_uploaded = false;
+                auto run_gpu_batch = [&](const std::vector<GpuPick>& gp) {
+                    if (gp.empty()) return;
                     std::fill(h_plan.begin(), h_plan.begin() + (size_t) T * kPicks, 0ull);
                     std::fill(h_w.begin(), h_w.begin() + (size_t) T * kPicks, 0.0f);
                     int cnt[kWin] = {};
-                    for (const auto& vp : vpicks) {
-                        const int slot_i = cnt[vp.t]++;
+                    for (const auto& p : gp) {
+                        const int slot_i = cnt[p.t]++;
                         if (slot_i < l.k_exp) {
-                            h_plan[(size_t) vp.t * kPicks + (size_t) slot_i] = vt[(size_t) vp.e];
-                            h_w[(size_t) vp.t * kPicks + (size_t) slot_i] = vp.w;
+                            h_plan[(size_t) p.t * kPicks + (size_t) slot_i] = p.addr;
+                            h_w[(size_t) p.t * kPicks + (size_t) slot_i] = p.w;
                         }
                     }
-                    // Copy compact x rows (stride D) and plan/w to GPU
                     cudaMemcpyAsync(helper_plan, h_plan.data(), (size_t) T * kPicks * 8, cudaMemcpyHostToDevice, helper_st);
                     cudaMemcpyAsync(helper_w, h_w.data(), (size_t) T * kPicks * 4, cudaMemcpyHostToDevice, helper_st);
-                    for (int t = 0; t < T; ++t) {
-                        if (cnt[t] == 0) continue;
-                        cudaMemcpyAsync(helper_x + (size_t) t * D, h_x.data() + (size_t) t * (size_t) kMaxDim,
-                                        D * sizeof(float), cudaMemcpyHostToDevice, helper_st);
+                    if (!x_uploaded) {
+                        for (int t = 0; t < T; ++t) {
+                            if (!((tmask >> t) & 1u)) continue;
+                            cudaMemcpyAsync(helper_x + (size_t) t * D, h_x.data() + (size_t) t * (size_t) kMaxDim,
+                                            D * sizeof(float), cudaMemcpyHostToDevice, helper_st);
+                        }
+                        x_uploaded = true;
                     }
                     cudaMemsetAsync(rh_dout, 0, (size_t) T * D * sizeof(float), helper_st);
                     if (T > 1) {
@@ -1334,47 +1369,6 @@
                         }
                     }
                     cudaMemcpyAsync(h_vout.data(), rh_dout, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToHost, helper_st);
-                    gpu_ran = true;
-                    v_tot += (long long) vpicks.size();
-                }
-                // 2) Simultaneously compute Linux RAM-store / CPU-lane picks!
-                for (int t = 0; t < T; ++t) {
-                    if ((tmask >> t) & 1u) std::memset(h_yout.data() + (size_t) t * D, 0, D * sizeof(float));
-                }
-                if (!cpicks.empty()) {
-                    std::sort(cpicks.begin(), cpicks.end(), [](const RecvPick& a, const RecvPick& b) {
-                        return a.e != b.e ? a.e < b.e : a.t < b.t;
-                    });
-                    float wv[kWin * kPicks];
-                    int tok_of[kWin * kPicks];
-                    int nslots = 0;
-                    ents.clear();
-                    for (size_t a = 0; a < cpicks.size();) {
-                        Ent en;
-                        en.e = cpicks[a].e;
-                        en.slot0 = nslots;
-                        en.n = 0;
-                        while (a < cpicks.size() && cpicks[a].e == en.e && en.n < kc::kExl3CpuMaxN) {
-                            en.tok[en.n++] = cpicks[a].t;
-                            tok_of[nslots] = cpicks[a].t;
-                            wv[nslots] = cpicks[a].w;
-                            ++nslots;
-                            ++a;
-                        }
-                        ents.push_back(en);
-                    }
-                    if (store && store->covers(l.il)) cpu_experts_store(l, h_x.data(), ents, (size_t) kMaxDim);
-                    else cpu_experts(l, h_x.data(), ents, (size_t) kMaxDim);
-                    for (int sl = 0; sl < nslots; ++sl) {
-                        float* o = h_yout.data() + (size_t) tok_of[sl] * D;
-                        const float* y = c_yd.data() + (size_t) sl * D;
-                        const float wt = wv[sl];
-                        for (size_t e = 0; e < D; ++e) o[e] += wt * y[e];
-                    }
-                    c_tot += (long long) cpicks.size();
-                }
-                // 3) Sync GPU stream and merge VRAM results into h_yout
-                if (gpu_ran) {
                     cudaStreamSynchronize(helper_st);
                     for (int t = 0; t < T; ++t) {
                         if (!((tmask >> t) & 1u)) continue;
@@ -1382,6 +1376,95 @@
                         const float* vy = h_vout.data() + (size_t) t * D;
                         for (size_t e = 0; e < D; ++e) o[e] += vy[e];
                     }
+                };
+
+                // 1) Separate cpicks into GPU-streamable RAM-store experts vs CPU fallback
+                std::vector<RecvPick> cpu_fb;
+                struct StreamExp { int e; int sto; };
+                std::vector<StreamExp> s_exps;
+                std::vector<RecvPick> s_picks;
+                if (!cpicks.empty() && rh_stage != nullptr && rh_stage_n > 0 && store && store->covers(l.il) &&
+                    l.lay.fmt == gg::kFmtMXFP4 && l.n_cls == 1) {
+                    std::sort(cpicks.begin(), cpicks.end(), [](const RecvPick& a, const RecvPick& b) {
+                        return a.e != b.e ? a.e < b.e : a.t < b.t;
+                    });
+                    for (size_t a = 0; a < cpicks.size();) {
+                        const int e = cpicks[a].e;
+                        const int sto = store->acquire(l.il, e);
+                        if (sto >= 0) {
+                            s_exps.push_back({e, sto});
+                            while (a < cpicks.size() && cpicks[a].e == e) s_picks.push_back(cpicks[a++]);
+                        } else {
+                            while (a < cpicks.size() && cpicks[a].e == e) cpu_fb.push_back(cpicks[a++]);
+                        }
+                    }
+                } else {
+                    cpu_fb = std::move(cpicks);
+                }
+
+                // 2) Execute permanent VRAM picks + streamed RAM-store picks on helper GPU (zero host CPU math!)
+                gbatch.clear();
+                for (const auto& vp : vpicks) gbatch.push_back({vt[(size_t) vp.e], vp.t, vp.w});
+                v_tot += (long long) vpicks.size();
+
+                if (s_exps.empty()) {
+                    run_gpu_batch(gbatch);
+                } else {
+                    for (size_t base = 0; base < s_exps.size(); base += (size_t) rh_stage_n) {
+                        const size_t bend = std::min(s_exps.size(), base + (size_t) rh_stage_n);
+                        for (size_t u = base; u < bend; ++u) {
+                            uint8_t* dst_slot = rh_stage + (u - base) * stage_blob;
+                            const int sto = s_exps[u].sto;
+                            for (int r = 0; r < 3; ++r) {
+                                cudaMemcpyAsync(dst_slot + l.lay.trellis[r], store->mat_of(sto, r),
+                                                mx_part_bytes(l, r), cudaMemcpyHostToDevice, helper_st);
+                            }
+                            const unsigned long long saddr = (unsigned long long) (uintptr_t) dst_slot;
+                            for (const auto& sp : s_picks) {
+                                if (sp.e == s_exps[u].e) {
+                                    gbatch.push_back({saddr, sp.t, sp.w});
+                                    ++s_tot;
+                                }
+                            }
+                        }
+                        run_gpu_batch(gbatch);
+                        gbatch.clear();
+                        for (size_t u = base; u < bend; ++u) store->unpin(s_exps[u].sto);
+                    }
+                }
+
+                // 3) Rare CPU fallback only if an expert was evicted from RAM store or GPU-stream disabled
+                if (!cpu_fb.empty()) {
+                    std::sort(cpu_fb.begin(), cpu_fb.end(), [](const RecvPick& a, const RecvPick& b) {
+                        return a.e != b.e ? a.e < b.e : a.t < b.t;
+                    });
+                    float wv[kWin * kPicks];
+                    int tok_of[kWin * kPicks];
+                    int nslots = 0;
+                    ents.clear();
+                    for (size_t a = 0; a < cpu_fb.size();) {
+                        Ent en;
+                        en.e = cpu_fb[a].e;
+                        en.slot0 = nslots;
+                        en.n = 0;
+                        while (a < cpu_fb.size() && cpu_fb[a].e == en.e && en.n < kc::kExl3CpuMaxN) {
+                            en.tok[en.n++] = cpu_fb[a].t;
+                            tok_of[nslots] = cpu_fb[a].t;
+                            wv[nslots] = cpu_fb[a].w;
+                            ++nslots;
+                            ++a;
+                        }
+                        ents.push_back(en);
+                    }
+                    if (store && store->covers(l.il)) cpu_experts_store(l, h_x.data(), ents, (size_t) kMaxDim, nullptr);
+                    else cpu_experts(l, h_x.data(), ents, (size_t) kMaxDim);
+                    for (int sl = 0; sl < nslots; ++sl) {
+                        float* o = h_yout.data() + (size_t) tok_of[sl] * D;
+                        const float* y = c_yd.data() + (size_t) sl * D;
+                        const float wt = wv[sl];
+                        for (size_t e = 0; e < D; ++e) o[e] += wt * y[e];
+                    }
+                    c_tot += (long long) cpu_fb.size();
                 }
                 // 4) Pack active rows (BF16 or F32) and send kRhAns
                 part::Writer aw;
@@ -1400,10 +1483,19 @@
                 if (!rh_conn->send_frame(part::kRhAns, aw.b.data(), aw.b.size(), apay, abytes)) break;
                 busy_ms += now_ms() - tj0;
                 ++jobs;
+                const double tnow = now_ms();
+                if (tnow - last_log_ms >= 5000.0 && jobs > last_log_jobs) {
+                    std::fprintf(stderr,
+                                 "ds4: TCP helper live: %lld jobs (%lld VRAM, %lld RAM->GPU stream, %lld CPU), %.2f ms/job\n",
+                                 jobs, v_tot, s_tot, c_tot, busy_ms / (double) jobs);
+                    std::fflush(stderr);
+                    last_log_ms = tnow;
+                    last_log_jobs = jobs;
+                }
             }
             std::fprintf(stderr,
-                         "ds4: TCP helper: lead disconnected after %lld jobs (%lld VRAM picks, %lld RAM/CPU picks, %.1f ms busy)\n",
-                         jobs, v_tot, c_tot, busy_ms);
+                         "ds4: TCP helper: lead disconnected after %lld jobs (%lld VRAM, %lld RAM->GPU stream, %lld CPU, %.1f ms busy)\n",
+                         jobs, v_tot, s_tot, c_tot, busy_ms);
             std::fflush(stderr);
             rh_conn->close();
         }
