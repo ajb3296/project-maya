@@ -2301,7 +2301,7 @@ class StrataEngine:
         except OSError:
             pass
 
-    def stop(self):
+    def cut(self):
         """End the request in flight at its next step (its answer is cut there)."""
         self._ask_end()
         if self.can_stop:
@@ -9284,6 +9284,9 @@ def main() -> int:
         from serve import telemetry
         telemetry.HIP_BIN_DIRS = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     svc.model_label = maya_quants.config_label(cfg)     # (configs of every release: by their installer record)
+    retired = maya_quants.retired_notice(cfg)
+    if retired and not os.environ.get("MAYA_DS4_RETIRED_NOTED"):
+        print(f"[maya] {retired}", flush=True)
     svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
     if (cfg.get("mixed_gpus_active") or two_gpus) and svc.model_label:   # (the dashboard shows it: both GPUs on)
         svc.model_label += " · AMD + NVIDIA"
@@ -9390,7 +9393,7 @@ def main() -> int:
                 print("[maya] stopping: the request in progress finished", flush=True)
             else:
                 print(f"[maya] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
-                engine.stop()
+                engine.cut()
                 # the cut request ends at its next step (DONE, or an error if the engine died): only then QUIT, so its
                 # last lines are read by the request and not by close()
                 with svc.fifo:
