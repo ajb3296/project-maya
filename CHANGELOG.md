@@ -4,6 +4,46 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.26 - 2026-12-18
+
+Added **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-S** (`IQ2_M`, `38.6 GB` single GGUF file with built-in MTP) to setup and the Models page (`--setup --model nemochonk-maya-s`), opt-in refusal ablation for Mistral 5 Nano (Maya-L, Maya-M, and Maya-S), major Linux / WSL2 Intel Arc speed-ups on Maya-L, and a fix for 3-GPU tensor-parallel startup on Maya-M. Maya-L stays the default where it fits; all other models are unchanged from v1.2.25.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-S
+- **Compact single-file quant:** `38.6 GB` (`36.0 GiB`) in a single GGUF file (`IQ2_M` routed experts, `Q8_0` dense weights, inline MTP) at [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF), sharing the same `3.34 GB` BF16 vision projector (`vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`) with Maya-L and Maya-M. Held-out KL divergence against Maya-L: **`0.0444`** (80 held-out sequences, 121K own tokens across 15 categories).
+- **Which PCs it suits:** for PCs where Maya-L (`60.0 GB`) and Maya-M (`45.9 GB`) do not fit — about `38.6 GB` of weights (`48–56 GB` of VRAM + RAM in total recommended). Where Maya-L fits, it stays the default. On NVIDIA Tesla V100 (`1×`, `2× PP`, `3× TP`), Maya-S matches or edges out Maya-L in both decoding and 2K prompt reading; on AMD it answers faster with MTP on Gorgon Halo (`+43%`), Halo + RX 7900 XTX (`+4%`), and RX 7900 XTX (`+9%`).
+- **Measured performance on Maya-S (`maya-nemochonk`):**
+  - **NVIDIA (CUDA, built for Volta and newer `sm_70+`; tested on Tesla V100):** **3× V100 (`TP=3`)** `109.1 tok/s` plain / `144.4 tok/s` med (`156.9` peak) with MTP (`1,472 tok/s` 2K / `1,363 tok/s` 8K prompt); **2× V100 (`PP=2`)** `69.9 tok/s` plain / `90.8 tok/s` med (`95.5` peak) with MTP (`1,404 tok/s` 2K / `1,284 tok/s` 8K prompt); **1× V100 offload** (warm `.nc_eprof`) `45.0 tok/s` plain / `60.7 tok/s` med (`66.8` peak) with MTP (`1,053 tok/s` 2K / `913 tok/s` 8K prompt; cold `43.2 / 55.4`).
+  - **AMD (HIP):** **Gorgon Halo + RX 7900 XTX mixed** `78.2 tok/s` plain / `105.6 tok/s` with MTP (`+4%` over Maya-L; `1,858 tok/s` 2K prompt); **Gorgon Halo (UMA)** `30.2 tok/s` plain / `44.3 tok/s` with MTP (`+35%` / `+43%` over Maya-L; `807 tok/s` 2K prompt); **RX 7900 XTX alone** `57.3 tok/s` plain / `91.4 tok/s` with MTP (`+9%` over Maya-L; `1,729 tok/s` cold / `1,432 tok/s` warm 2K prompt).
+  - **Intel Arc (SYCL):** not measured on Maya-S in this release (SYCL IQ2/IQ3 kernels passed synthetic verification; Maya-L stays the default on Intel Arc where it fits).
+- **Install:** `./setup.sh --model nemochonk-maya-s` (Windows: `START-MAYA.bat --model nemochonk-maya-s`), or install from the **Models** page in the browser.
+
+### Refusal ablation (opt-in)
+- **Refusal ablation for Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, opt-in):** Maya's own direction file (layer 25, scale `1.75`, shared across Maya-L, Maya-M, and Maya-S) is in the model's repo; setup downloads it (pinned by commit and SHA-256) and the Models page shows its switch. It is off until you switch it on (the Models page, or a request's `"ablate"`), and with it off the answers are bit-identical to plain runs across NVIDIA, AMD, and Intel Arc. On our held-out test prompts, refused requests went from `100%` to `3.9%` with thinking off (`0%` false refusals on ordinary prompts on Maya-L and Maya-S, `1.0%` on Maya-M) and from `95.8%` to `4.2–12.5%` with thinking on (`0%` false refusals on ordinary prompts across all three sizes).
+
+### Intel Arc (Linux / WSL2) speed-ups on Mistral 5 Nano (`maya-nemochonk`)
+- **Much faster Linux / WSL2 performance on Maya-L** (`Arc B580` 12 GB + 64 GB host RAM).
+- **Measured with the default launcher on Maya-L (`60.0 GB`) at 56 GiB WSL2 memory with the model on the Linux ext4 disk:** `24.9 tok/s` plain / `25.8 tok/s` with MTP and `252 tok/s` 2K prompt (up to `29.4` plain / `33.0` MTP / `394 tok/s` warm 2K with `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1`). Achieving the 56 GiB figures requires raising the WSL2 memory limit in `%UserProfile%\.wslconfig` (for example `memory=56GB` on a 64 GB PC) and storing the model on the Linux ext4 disk (`~/maya-models`, which setup already defaults to on WSL2).
+
+### Fixes
+- **Fixed:** Maya-M no longer fails to start on three GPUs in tensor-parallel mode (v1.2.25). Verified on 3× Tesla V100 (`TP=3`): Maya-M `106.1 tok/s` plain / `147.2 tok/s` MTP (`1,471 tok/s` 2K), Maya-S `109.1 tok/s` plain / `144.4 tok/s` MTP (`1,472 tok/s` 2K), and Maya-L bit-exact unchanged.
+
+## v1.2.25 - 2026-12-18
+
+Added **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-M** (`IQ3_S` routed experts + `Q8_0` dense weights + built-in MTP) to setup and the Models page (`--setup --model nemochonk-maya-m`). Maya-L and all other models are unchanged from v1.2.24.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-M
+- **Smaller quant, very close to Maya-L:** `45.9 GB` (`42.8 GiB`) across 2 GGUF shards (`IQ3_S` routed experts, `Q8_0` dense weights, inline MTP) at [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF), sharing the same `3.34 GB` BF16 vision projector (`vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`) with Maya-L. Held-out KL divergence against Maya-L: **`0.0197`** (80 held-out sequences, 121K own tokens across 15 categories).
+- **Which PCs it suits:** for PCs where Maya-L does not fit — about `46 GB` of weights instead of `60 GB` (`56–64 GB` of VRAM + RAM in total recommended). Where Maya-L fits, it stays the default: it reads prompts faster on every PC we measured, and on Intel Arc and a single discrete Radeon it also answers faster. Maya-M answers faster on Gorgon Halo (`+37%` plain, `+44%` with MTP) and the same on Halo + XTX.
+- **Prompt reading note:** prompt reading with `IQ3_S` experts is slower than Maya-L's for now (2K prompt: Halo + XTX `1,311` vs `3,672 tok/s`; Halo `624` vs `1,449 tok/s`); faster IQ prompt kernels are being worked on.
+- **Measured performance on Maya-M (`maya-nemochonk`):**
+  - **AMD (HIP):** **Gorgon Halo + RX 7900 XTX mixed** `78.3 tok/s` plain / `100.2 tok/s` with MTP (`1,311 tok/s` 2K prompt); **Gorgon Halo (UMA)** `30.6 tok/s` plain / `44.6 tok/s` with MTP (`+37%` / `+44%` over Maya-L; `624 tok/s` 2K prompt); **RX 7900 XTX alone** `54.1 tok/s` plain / `71.0 tok/s` with MTP (`1,430 tok/s` cold / `1,211 tok/s` warm 2K prompt).
+  - **NVIDIA (CUDA, built for Volta and newer `sm_70+`; tested on a single 24 GB NVIDIA L4 `sm_89` with RAM offload):** `10.8 tok/s` plain (`11.3` steady, `15.3` peak) / `11.0 tok/s` with MTP (`11.8` steady, `14.4` peak; `789 tok/s` 2K prompt).
+  - **Intel Arc (SYCL, tested on Windows 11, Arc B580 12 GB + 64 GB RAM):** `12.2 tok/s` plain / `14.3 tok/s` with MTP (`248 tok/s` 2K prompt); slower than Maya-L on the same PC (`33.1 tok/s`) — use Maya-L there if it fits. Linux / WSL2 Maya-M rows come in the next release.
+- **Install:** `./setup.sh --model nemochonk-maya-m` (Windows: `START-MAYA.bat --model nemochonk-maya-m`), or install from the **Models** page in the browser.
+
+### Fixes
+- **Fixed:** Windows NVIDIA (CUDA) build of the Mistral engine on PCs with a non-UTF-8 system code page (#1832, thanks ajb3296).
+
 ## v1.2.24 - 2026-12-18
 
 Major speed-ups for **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** across AMD, Intel Arc, and NVIDIA; adaptive MTP drafting with fast suffix prompt lookup; thinking-budget controls; **19 engine robustness fixes**; **16 setup, API, and dashboard user-path fixes**; and full IQ/K-quant runtime support ready for smaller Mistral 5 Nano quants coming in a follow-up release. Default answers for DeepSeek-V4.1-Flash and other existing models are unchanged from v1.2.23.
